@@ -175,29 +175,32 @@ function getDepthDirective(depth: string, durationSeconds: number): string {
       return [
         'NARRATION DEPTH — CONTINUOUS PLAY-BY-PLAY:',
         `- Cover 94%–98% of the entire video duration from 0.0s all the way to the very last second. ${targetSegs}.`,
-        '- Leave almost NO silent gaps between segments (keep pauses between 0.08s and 0.35s). Never stop early and never skip silent acting, walking, glances, tension-building shots, or scene transitions.',
+        '- STRICT SCENE DURATION LIMIT: Every single scene segment MUST be 2.5 to 6.0 seconds MAXIMUM (endTime - startTime <= 6.0s). Never create a scene longer than 6.0 seconds; split longer actions into consecutive <= 6.0s scenes.',
+        '- Leave almost NO silent delays between scenes (keep pauses between 0.08s and 0.35s). Never stop early and never skip silent acting, walking, glances, tension-building shots, or scene transitions.',
         '- Describe micro-actions, facial expressions, body language, AND every important object/item/prop on screen (e.g., phones, letters, keys, weapons, vehicles, doors, furniture, lighting, clothing, background clues) and how characters interact with them.',
       ].join('\n');
     }
     case 'balanced': {
       const targetSegs = hasDur
-        ? `Aim for roughly ${Math.max(3, Math.round(durationSeconds / 7))} to ${Math.max(5, Math.round(durationSeconds / 5))} segments spanning 0.0s to ${durationSeconds.toFixed(1)}s`
+        ? `Aim for roughly ${Math.max(3, Math.round(durationSeconds / 5.5))} to ${Math.max(5, Math.round(durationSeconds / 4.5))} segments spanning 0.0s to ${durationSeconds.toFixed(1)}s`
         : 'Cover each major scene beat cleanly';
       return [
         'NARRATION DEPTH — BALANCED RECAP:',
-        `- Cover 70%–82% of the video timeline from start through the final scene. ${targetSegs}.`,
+        `- Cover 75%–85% of the video timeline from start through the final scene. ${targetSegs}.`,
+        '- STRICT SCENE DURATION LIMIT: Every single scene segment MUST be <= 6.0 seconds (endTime - startTime <= 6.0s), and keep gaps/delays between scenes short (<= 1.0s).',
         '- Describe key character actions and important objects/props while leaving brief breathing room for impactful background sound.',
       ].join('\n');
     }
     case 'detailed':
     default: {
       const targetSegs = hasDur
-        ? `Aim for roughly ${Math.max(4, Math.round(durationSeconds / 5))} to ${Math.max(7, Math.round(durationSeconds / 3.5))} segments spanning 0.0s to ${durationSeconds.toFixed(1)}s`
-        : 'Break every 3.5–6 seconds of visual action or dialogue into rich segments';
+        ? `Aim for roughly ${Math.max(4, Math.round(durationSeconds / 4.8))} to ${Math.max(7, Math.round(durationSeconds / 3.5))} segments spanning 0.0s to ${durationSeconds.toFixed(1)}s`
+        : 'Break every 3.0–6.0 seconds of visual action or dialogue into rich segments';
       return [
         'NARRATION DEPTH — DETAILED STORY FLOW:',
         `- Cover 88%–96% of the entire video duration from 0.0s ALL THE WAY through the very final second so the narration matches the full length of the acted video. ${targetSegs}.`,
-        '- Keep gaps between consecutive segments small (typically 0.15s–0.6s, never exceeding 1.2s during active scenes). Do NOT stop early before the ending and do NOT leave stretches of silent acting un-narrated.',
+        '- STRICT SCENE DURATION LIMIT: Keep every scene segment between 2.5s and 6.0s MAXIMUM (endTime - startTime <= 6.0s). If an action lasts longer than 6 seconds, split it into consecutive <= 6.0s scenes.',
+        '- Keep delays between consecutive scenes very short (typically 0.15s–0.5s, never exceeding 1.0s). Do NOT stop early before the ending and do NOT leave stretches of silent acting un-narrated.',
         '- Never write bare 1-line labels like "He walks in." Instead, write vivid, flowing narration per window describing WHO is acting, their facial expressions/gestures, WHAT objects/items/props and surroundings appear on screen, and HOW this moment connects seamlessly from the previous scene to the next.',
       ].join('\n');
     }
@@ -351,9 +354,71 @@ function normalizeCharactersAndSegments(
     .filter((s) => s.translatedText.length > 0)
     .sort((a, b) => a.startTime - b.startTime);
 
+  // Split any segment longer than 6.0s into consecutive <= 6.0s scenes
+  const maxSceneSeconds = 6.0;
+  const splitTextEvenly = (text: string, parts: number): string[] => {
+    const trimmed = text.trim();
+    if (parts <= 1 || !trimmed) return [trimmed];
+    const hasSpaces = /\s/.test(trimmed);
+    const units = hasSpaces
+      ? trimmed.split(/\s+/)
+      : trimmed.split(/(?<=[។.!?,;:])/);
+    if (units.length >= parts) {
+      const result: string[] = [];
+      const perPart = units.length / parts;
+      for (let i = 0; i < parts; i++) {
+        const startIdx = Math.round(i * perPart);
+        const endIdx = i === parts - 1 ? units.length : Math.round((i + 1) * perPart);
+        const slice = units.slice(startIdx, endIdx).join(hasSpaces ? ' ' : '').trim();
+        if (slice) result.push(slice);
+      }
+      if (result.length > 0) return result;
+    }
+    const result: string[] = [];
+    const chunkLen = Math.ceil(trimmed.length / parts);
+    for (let i = 0; i < parts; i++) {
+      const slice = trimmed.slice(i * chunkLen, (i + 1) * chunkLen).trim();
+      if (slice) result.push(slice);
+    }
+    return result.length > 0 ? result : [trimmed];
+  };
+
+  const chunked: NormalizedSegment[] = [];
+  for (const seg of mapped) {
+    const totalDur = seg.endTime - seg.startTime;
+    if (totalDur <= maxSceneSeconds + 0.05) {
+      chunked.push(seg);
+      continue;
+    }
+    const numChunks = Math.ceil(totalDur / maxSceneSeconds);
+    const textParts = splitTextEvenly(seg.translatedText, numChunks);
+    const actualChunks = textParts.length;
+    const gap = 0.06;
+    const usableDur = Math.max(0.8 * actualChunks, totalDur - gap * (actualChunks - 1));
+    const sliceDur = usableDur / actualChunks;
+
+    for (let i = 0; i < actualChunks; i++) {
+      const cStart = Number((seg.startTime + i * (sliceDur + gap)).toFixed(2));
+      const cEnd = Number(
+        Math.min(
+          seg.endTime,
+          i === actualChunks - 1 ? seg.endTime : cStart + Math.min(maxSceneSeconds, sliceDur)
+        ).toFixed(2)
+      );
+      if (cEnd - cStart < 0.5) continue;
+      chunked.push({
+        ...seg,
+        id: i === 0 ? seg.id : `${seg.id}-p${i + 1}`,
+        startTime: cStart,
+        endTime: Number(Math.min(cEnd, cStart + maxSceneSeconds).toFixed(2)),
+        translatedText: textParts[i],
+      });
+    }
+  }
+
   // Resolve any accidental overlaps cleanly while preserving scene sync
   const stabilized: NormalizedSegment[] = [];
-  for (const seg of mapped) {
+  for (const seg of chunked) {
     if (stabilized.length === 0) {
       stabilized.push(seg);
       continue;
@@ -369,7 +434,10 @@ function normalizeCharactersAndSegments(
         }
         seg.startTime = shiftedStart;
         seg.endTime = Number(
-          Math.max(seg.startTime + 0.8, maxDur > 0 ? Math.min(maxDur, seg.endTime) : seg.endTime).toFixed(2)
+          Math.min(
+            shiftedStart + maxSceneSeconds,
+            Math.max(seg.startTime + 0.8, maxDur > 0 ? Math.min(maxDur, seg.endTime) : seg.endTime)
+          ).toFixed(2)
         );
       }
     }
@@ -482,7 +550,7 @@ async function startServer() {
         getDepthDirective(narrationDepth, durationHint),
         '',
         'Rules for a continuous, synchronized, object-and-action-rich timeline script:',
-        '1. Full Start-to-Finish Coverage (Zero Early Cutoff): Cover the ENTIRE video from near 0.0s ALL THE WAY to the final second (' + (durationHint > 0 ? `${durationHint.toFixed(1)}s` : 'end of video') + ') with strictly non-overlapping startTime and endTime (in seconds). Do NOT stop halfway or skip the ending. Break longer acting sequences into consecutive 3.5–7.5 second beats so narration continues steadily until the video ends.',
+        '1. Full Start-to-Finish Coverage & 6s Max Per Scene: Cover the ENTIRE video from near 0.0s ALL THE WAY to the final second (' + (durationHint > 0 ? `${durationHint.toFixed(1)}s` : 'end of video') + ') with strictly non-overlapping startTime and endTime. Each individual scene segment MUST be 2.5 to 6.0 seconds MAXIMUM (endTime - startTime <= 6.0s), and keep delays/gaps between scenes short (<= 0.6s).',
         '2. Character Actions & Objects/Items on Screen: In EVERY narration segment, vividly describe BOTH what the characters are doing (movement, posture, gaze, facial expression, reaction) AND the concrete objects/items/props/environment visible on screen (e.g., bags, phones, documents, weapons, tools, vehicles, tables, doors, clothing, lighting, background details) and how characters interact with them.',
         '3. Narrator Role ("narration"): Use segmentType "narration" for storytelling, action/object description, emotional tension, setting shifts, and transitions before/after dialogue. For ALL "narration" segments, speakerName MUST be "Narrator" and speakerGender MUST be "Male".',
         '4. Seamless Story Continuity: Write the narration as one continuous, engaging story—NOT disconnected bullet captions. Connect every segment smoothly to the previous and next moment using natural cause-and-effect, temporal flow, and suspenseful storytelling connectors in ' + targetLanguage + '.',
@@ -633,7 +701,7 @@ async function startServer() {
             ? `Continue seamlessly right after the previous beat ("${lastSeg.translatedText}") so the story flows uninterrupted.`
             : '',
           'Rules:',
-          `1. Generate chronological, non-overlapping segments starting at or after ${(lastEnd + 0.1).toFixed(2)}s and covering all the way up to ${effectiveDuration.toFixed(2)}s.`,
+          `1. Generate chronological, non-overlapping segments starting at or after ${(lastEnd + 0.1).toFixed(2)}s and covering all the way up to ${effectiveDuration.toFixed(2)}s, with each segment strictly <= 6.0 seconds long and minimal gaps (<= 0.5s).`,
           '2. Describe BOTH character actions (movements, expressions, interactions) AND all visible objects/props/items/setting details in the remaining footage.',
           '3. Keep segmentType "narration" strictly speakerName "Narrator" (Male) and use "dialogue" for spoken character lines.',
           `4. Match translatedText spoken length strictly to each (endTime - startTime) window in natural ${targetLanguage} so audio stays synchronized with the visuals.`,
@@ -890,7 +958,7 @@ async function startServer() {
         `2. Fill un-narrated gaps (>= 1.2s) between segments AND extend all the way to the end (${durationLimit > 0 ? `${durationLimit.toFixed(1)}s` : 'final second'}) by extending adjacent narration windows or inserting bridging "narration" segments (speakerName: "Narrator", speakerGender: "Male").`,
         '3. Keep all existing "dialogue" segments accurate to their speakerName, speakerGender, and exact timestamp.',
         `4. Strictly pace every translatedText to fit inside its (endTime - startTime) window at a natural speaking speed in ${lang} so audio and visuals stay perfectly synchronized.`,
-        '5. Ensure startTime and endTime are strictly chronological, non-overlapping, and within [0, videoDuration].',
+        '5. Ensure every segment is <= 6.0 seconds long (endTime - startTime <= 6.0s), strictly chronological, non-overlapping, with minimal gaps (<= 0.6s) and within [0, videoDuration].',
         `Existing Script JSON:\n${JSON.stringify(compactInput)}`,
       ]
         .filter(Boolean)

@@ -131,8 +131,7 @@ export function exportSubtitlesSrt(segments: RecapSegment[]): string {
   const sorted = [...segments].sort((a, b) => a.startTime - b.startTime);
   return sorted
     .map((seg, idx) => {
-      const prefix = seg.segmentType === 'dialogue' ? `[${seg.speakerName}] ` : '';
-      return `${idx + 1}\n${formatSrtTimecode(seg.startTime)} --> ${formatSrtTimecode(seg.endTime)}\n${prefix}${seg.translatedText.trim()}\n`;
+      return `${idx + 1}\n${formatSrtTimecode(seg.startTime)} --> ${formatSrtTimecode(seg.endTime)}\n${seg.translatedText.trim()}\n`;
     })
     .join('\n');
 }
@@ -354,10 +353,7 @@ export async function exportDubbedVideoWebm(
         const t = tempVideo.currentTime;
         const activeSeg = sorted.find((s) => t >= s.startTime && t <= s.endTime);
         if (activeSeg) {
-          const text =
-            activeSeg.segmentType === 'dialogue'
-              ? `${activeSeg.speakerName}: ${activeSeg.translatedText}`
-              : activeSeg.translatedText;
+          const text = activeSeg.translatedText;
           ctx.save();
           const fontSize = Math.max(16, Math.round(height * 0.032));
           ctx.font = `600 ${fontSize}px "DM Sans", sans-serif`;

@@ -346,12 +346,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             {activeSegment && (
               <div className="pointer-events-none absolute inset-x-4 bottom-4 flex justify-center">
                 <div className="max-w-xl rounded-md bg-black/80 px-4 py-2 text-center backdrop-blur-xs">
-                  <div className="text-[11px] font-medium text-slate-300">
-                    {activeSegment.segmentType === 'dialogue'
-                      ? `${activeSegment.speakerName} (${activeSegment.speakerGender})`
-                      : 'Narrator (Male)'}
-                  </div>
-                  <p className="mt-0.5 text-sm font-medium leading-snug text-white">
+                  <p className="text-sm font-medium leading-snug text-white">
                     {activeSegment.translatedText}
                   </p>
                 </div>
