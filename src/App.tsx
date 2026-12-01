@@ -1,0 +1,601 @@
+import { useEffect, useRef, useState } from 'react';
+import { ExportView } from './components/ExportView';
+import { ScriptEditor } from './components/ScriptEditor';
+import { VideoStage } from './components/VideoStage';
+import { VoiceCastPanel } from './components/VoiceCastPanel';
+import {
+  MALE_NARRATOR_VOICES,
+  getDefaultVoiceForGender,
+} from './constants/voices';
+import {
+  CharacterCast,
+  ProjectAnalysis,
+  RecapSegment,
+  RecapTone,
+  SpeakerGender,
+} from './types/studio';
+
+type StudioTab = 'workspace' | 'voices' | 'export';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<StudioTab>('workspace');
+
+  // Source video state
+  const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [videoUrl, setVideoUrl] = useState<string | null>(null);
+  const [videoDuration, setVideoDuration] = useState<number>(0);
+
+  // Studio configuration
+  const [targetLanguage, setTargetLanguage] = useState<string>('English');
+  const [recapTone, setRecapTone] = useState<RecapTone>('movie-recap');
+  const [narratorVoice, setNarratorVoice] = useState<string>(MALE_NARRATOR_VOICES[0].id);
+
+  // Audio preview mix controls
+  const [originalVolume, setOriginalVolume] = useState<number>(0.15);
+  const [voiceoverVolume, setVoiceoverVolume] = useState<number>(1.0);
+  const [dubPreviewEnabled, setDubPreviewEnabled] = useState<boolean>(true);
+
+  // Analysis & script state
+  const [analysis, setAnalysis] = useState<ProjectAnalysis | null>(null);
+  const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const [isTranslating, setIsTranslating] = useState<boolean>(false);
+  const [analyzeStatus, setAnalyzeStatus] = useState<string>('');
+  const [analyzeError, setAnalyzeError] = useState<string | null>(null);
+
+  // Playback & batch TTS state
+  const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
+  const [seekRequest, setSeekRequest] = useState<{ time: number; seq: number } | null>(null);
+  const [isBatchSynthesizing, setIsBatchSynthesizing] = useState<boolean>(false);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+
+  const hiddenPickerRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+    };
+  }, [videoUrl]);
+
+  const handleSelectFile = (file: File) => {
+    if (videoUrl) URL.revokeObjectURL(videoUrl);
+    const nextUrl = URL.createObjectURL(file);
+    setVideoFile(file);
+    setVideoUrl(nextUrl);
+    setVideoDuration(0);
+    setAnalysis(null);
+    setAnalyzeError(null);
+    setAnalyzeStatus('');
+    setActiveSegmentId(null);
+    setActiveTab('workspace');
+  };
+
+  const handleAnalyzeVideo = async () => {
+    if (!videoFile) return;
+    setIsAnalyzing(true);
+    setAnalyzeError(null);
+    setAnalyzeStatus('Uploading video to Gemini multimodal analyzer...');
+
+    try {
+      const formData = new FormData();
+      formData.append('video', videoFile);
+      formData.append('targetLanguage', targetLanguage);
+      formData.append('recapTone', recapTone);
+      if (videoDuration > 0) {
+        formData.append('videoDuration', String(videoDuration));
+      }
+
+      const statusTimer = window.setTimeout(() => {
+        setAnalyzeStatus(
+          'Analyzing frames, character actions, and foreign dialogue across the full timeline...'
+        );
+      }, 3500);
+
+      const res = await fetch('/api/analyze-video', {
+        method: 'POST',
+        body: formData,
+      });
+
+      window.clearTimeout(statusTimer);
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Video analysis failed.');
+      }
+
+      setAnalysis(data as ProjectAnalysis);
+      if (!videoDuration && data.videoDurationSeconds > 0) {
+        setVideoDuration(data.videoDurationSeconds);
+      }
+      setAnalyzeStatus('');
+    } catch (err) {
+      setAnalyzeError(err instanceof Error ? err.message : 'Unable to analyze video.');
+      setAnalyzeStatus('');
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const handleRetranslate = async () => {
+    if (!analysis) return;
+    setIsTranslating(true);
+    setAnalyzeError(null);
+    setAnalyzeStatus(`Adapting script and timing to ${targetLanguage}...`);
+
+    try {
+      const res = await fetch('/api/translate-script', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: analysis.title,
+          synopsis: analysis.synopsis,
+          sourceLanguage: analysis.detectedSourceLanguage,
+          targetLanguage,
+          recapTone,
+          segments: analysis.segments,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Translation failed.');
+      }
+
+      const translationMap = new Map<
+        string,
+        { translatedText: string; emotionStyle: string }
+      >();
+      for (const item of data.translations || []) {
+        translationMap.set(item.id, {
+          translatedText: item.translatedText,
+          emotionStyle: item.emotionStyle,
+        });
+      }
+
+      setAnalysis((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          title: data.title || prev.title,
+          synopsis: data.synopsis || prev.synopsis,
+          segments: prev.segments.map((seg) => {
+            const updated = translationMap.get(seg.id);
+            if (!updated) return seg;
+            return {
+              ...seg,
+              translatedText: updated.translatedText,
+              emotionStyle: updated.emotionStyle,
+              audioBase64: undefined,
+              audioDuration: undefined,
+              synthesisError: undefined,
+            };
+          }),
+        };
+      });
+      setAnalyzeStatus('');
+    } catch (err) {
+      setAnalyzeError(err instanceof Error ? err.message : 'Script translation failed.');
+      setAnalyzeStatus('');
+    } finally {
+      setIsTranslating(false);
+    }
+  };
+
+  const resolveVoiceForSegment = (
+    seg: RecapSegment,
+    currentAnalysis: ProjectAnalysis
+  ): string => {
+    if (seg.segmentType === 'narration') {
+      return narratorVoice;
+    }
+    const matched = currentAnalysis.characters.find(
+      (c) => c.name.toLowerCase() === seg.speakerName.toLowerCase()
+    );
+    if (matched) return matched.voiceId;
+    return getDefaultVoiceForGender(seg.speakerGender);
+  };
+
+  const synthesizeSegmentById = async (segId: string, snapshot?: ProjectAnalysis) => {
+    const current = snapshot || analysis;
+    if (!current) return;
+    const targetSeg = current.segments.find((s) => s.id === segId);
+    if (!targetSeg || !targetSeg.translatedText.trim()) return;
+
+    const voiceName = resolveVoiceForSegment(targetSeg, current);
+
+    setAnalysis((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        segments: prev.segments.map((s) =>
+          s.id === segId ? { ...s, isSynthesizing: true, synthesisError: undefined } : s
+        ),
+      };
+    });
+
+    try {
+      const res = await fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: targetSeg.translatedText,
+          voiceName,
+          mode: targetSeg.segmentType,
+          emotionStyle: targetSeg.emotionStyle,
+          speakerName: targetSeg.speakerName,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Voice generation failed.');
+      }
+
+      setAnalysis((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          segments: prev.segments.map((s) =>
+            s.id === segId
+              ? {
+                  ...s,
+                  isSynthesizing: false,
+                  audioBase64: data.audioBase64,
+                  audioDuration: data.durationSeconds,
+                  synthesisError: undefined,
+                }
+              : s
+          ),
+        };
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'TTS generation failed.';
+      setAnalysis((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          segments: prev.segments.map((s) =>
+            s.id === segId ? { ...s, isSynthesizing: false, synthesisError: msg } : s
+          ),
+        };
+      });
+    }
+  };
+
+  const handleSynthesizeAll = async (onlyMissing: boolean) => {
+    if (!analysis) return;
+    const queue = [...analysis.segments]
+      .sort((a, b) => a.startTime - b.startTime)
+      .filter((s) => (onlyMissing ? !s.audioBase64 : true));
+
+    if (queue.length === 0) return;
+
+    setIsBatchSynthesizing(true);
+    setBatchProgress({ done: 0, total: queue.length });
+
+    for (let i = 0; i < queue.length; i++) {
+      await synthesizeSegmentById(queue[i].id, analysis);
+      setBatchProgress({ done: i + 1, total: queue.length });
+    }
+
+    setIsBatchSynthesizing(false);
+    setBatchProgress(null);
+  };
+
+  const handleNarratorVoiceChange = (voiceId: string) => {
+    setNarratorVoice(voiceId);
+    setAnalysis((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        segments: prev.segments.map((s) =>
+          s.segmentType === 'narration'
+            ? { ...s, audioBase64: undefined, audioDuration: undefined }
+            : s
+        ),
+      };
+    });
+  };
+
+  const handleUpdateCharacter = (charId: string, patch: Partial<CharacterCast>) => {
+    setAnalysis((prev) => {
+      if (!prev) return prev;
+      const target = prev.characters.find((c) => c.id === charId);
+      const nextCharacters = prev.characters.map((c) =>
+        c.id === charId ? { ...c, ...patch } : c
+      );
+      const nextSegments = prev.segments.map((seg) => {
+        if (
+          seg.segmentType === 'dialogue' &&
+          target &&
+          seg.speakerName.toLowerCase() === target.name.toLowerCase()
+        ) {
+          return {
+            ...seg,
+            speakerGender: patch.gender ?? seg.speakerGender,
+            audioBase64: undefined,
+            audioDuration: undefined,
+          };
+        }
+        return seg;
+      });
+      return {
+        ...prev,
+        characters: nextCharacters,
+        segments: nextSegments,
+      };
+    });
+  };
+
+  const handleAddCharacter = (name: string, gender: SpeakerGender) => {
+    const newChar: CharacterCast = {
+      id: `char-${Date.now()}`,
+      name,
+      gender,
+      description: 'Custom added speaking character',
+      voiceId: getDefaultVoiceForGender(gender),
+    };
+    setAnalysis((prev) => {
+      if (!prev) {
+        return {
+          title: 'Untitled Recap Project',
+          detectedSourceLanguage: 'Foreign Language',
+          synopsis: '',
+          videoDurationSeconds: videoDuration,
+          characters: [newChar],
+          segments: [],
+        };
+      }
+      return {
+        ...prev,
+        characters: [...prev.characters, newChar],
+      };
+    });
+  };
+
+  const handleUpdateSegment = (segId: string, patch: Partial<RecapSegment>) => {
+    setAnalysis((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        segments: prev.segments.map((s) => (s.id === segId ? { ...s, ...patch } : s)),
+      };
+    });
+  };
+
+  const handleAddSegment = () => {
+    setAnalysis((prev) => {
+      if (!prev) return prev;
+      const sorted = [...prev.segments].sort((a, b) => a.startTime - b.startTime);
+      const lastEnd = sorted.length > 0 ? sorted[sorted.length - 1].endTime : 0;
+      const startTime = Number(lastEnd.toFixed(1));
+      const endTime = Number((startTime + 3.5).toFixed(1));
+      const newSeg: RecapSegment = {
+        id: `seg-${Date.now()}`,
+        startTime,
+        endTime,
+        segmentType: 'narration',
+        speakerName: 'Narrator',
+        speakerGender: 'Male',
+        sceneVisual: 'Custom scene note',
+        originalDialogue: '',
+        translatedText: 'Meanwhile, the next moment changes everything.',
+        emotionStyle: 'Engaging cinematic male narrator',
+      };
+      return {
+        ...prev,
+        segments: [...prev.segments, newSeg],
+      };
+    });
+  };
+
+  const handleDeleteSegment = (segId: string) => {
+    setAnalysis((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        segments: prev.segments.filter((s) => s.id !== segId),
+      };
+    });
+  };
+
+  const handleVideoTimeUpdate = (time: number) => {
+    if (!analysis) return;
+    const match = analysis.segments.find(
+      (s) => time >= s.startTime && time <= s.endTime
+    );
+    setActiveSegmentId(match ? match.id : null);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0B0F17] text-slate-100">
+      <input
+        ref={hiddenPickerRef}
+        type="file"
+        accept="video/mp4,video/webm,video/quicktime,video/x-matroska,video/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) handleSelectFile(f);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Top Navigation Bar (Strict 3-Zone Contract) */}
+      <header className="border-b border-slate-800 bg-[#0B0F17]">
+        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-8 px-6">
+          <a
+            href="#workspace"
+            onClick={(e) => {
+              e.preventDefault();
+              setActiveTab('workspace');
+            }}
+            className="font-display text-lg font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
+          >
+            KinoDub Studio
+          </a>
+
+          <nav className="flex items-center gap-6 text-sm font-medium">
+            <button
+              type="button"
+              onClick={() => setActiveTab('workspace')}
+              className={`border-b-2 py-5 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'workspace'
+                  ? 'border-blue-500 text-white'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Workspace
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('voices')}
+              className={`border-b-2 py-5 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'voices'
+                  ? 'border-blue-500 text-white'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Voice Cast
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('export')}
+              className={`border-b-2 py-5 transition-colors whitespace-nowrap shrink-0 ${
+                activeTab === 'export'
+                  ? 'border-blue-500 text-white'
+                  : 'border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Export
+            </button>
+          </nav>
+
+          <div className="flex items-center shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (analysis) {
+                  setActiveTab('export');
+                } else {
+                  hiddenPickerRef.current?.click();
+                }
+              }}
+              className="rounded-md bg-blue-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-500 whitespace-nowrap shrink-0"
+            >
+              {analysis ? 'Export Mix' : 'Upload Video'}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Studio Viewport */}
+      <main className="mx-auto max-w-[1440px] px-6 py-6">
+        {activeTab === 'workspace' && (
+          <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+            {/* Left Column: Video Preview, Timeline, Analysis & Voice Summary */}
+            <div className="flex flex-col gap-4 lg:col-span-6">
+              <VideoStage
+                videoUrl={videoUrl}
+                videoFileName={videoFile?.name || ''}
+                videoDuration={videoDuration}
+                targetLanguage={targetLanguage}
+                recapTone={recapTone}
+                segments={analysis?.segments || []}
+                activeSegmentId={activeSegmentId}
+                isAnalyzing={isAnalyzing}
+                analyzeStatus={analyzeStatus}
+                analyzeError={analyzeError}
+                hasAnalysis={Boolean(analysis)}
+                originalVolume={originalVolume}
+                voiceoverVolume={voiceoverVolume}
+                dubPreviewEnabled={dubPreviewEnabled}
+                onSelectFile={handleSelectFile}
+                onVideoDurationLoaded={setVideoDuration}
+                onTargetLanguageChange={setTargetLanguage}
+                onRecapToneChange={setRecapTone}
+                onAnalyze={handleAnalyzeVideo}
+                onRetranslate={handleRetranslate}
+                isTranslating={isTranslating}
+                onOriginalVolumeChange={setOriginalVolume}
+                onVoiceoverVolumeChange={setVoiceoverVolume}
+                onToggleDubPreview={() => setDubPreviewEnabled((v) => !v)}
+                onTimeUpdate={handleVideoTimeUpdate}
+                seekRequest={seekRequest}
+              />
+
+              {/* Quick Voice Casting Strip */}
+              <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-slate-800 bg-[#111827] px-4 py-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
+                  <span className="font-medium text-white">Voice Cast</span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span>Narrator: {narratorVoice} (Male Only)</span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span>
+                    Characters:{' '}
+                    {analysis && analysis.characters.length > 0
+                      ? analysis.characters
+                          .map((c) => `${c.name} (${c.gender} · ${c.voiceId})`)
+                          .join(', ')
+                      : 'Detected automatically on analysis'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('voices')}
+                  className="text-xs font-medium text-blue-400 transition-colors hover:text-blue-300 whitespace-nowrap shrink-0"
+                >
+                  Configure Voices
+                </button>
+              </div>
+            </div>
+
+            {/* Right Column: Synchronized Recap & Dialogue Script Editor */}
+            <div className="lg:col-span-6">
+              <ScriptEditor
+                analysis={analysis}
+                narratorVoice={narratorVoice}
+                targetLanguage={targetLanguage}
+                activeSegmentId={activeSegmentId}
+                isBatchSynthesizing={isBatchSynthesizing}
+                batchProgress={batchProgress}
+                onUpdateTitle={(title) =>
+                  setAnalysis((prev) => (prev ? { ...prev, title } : prev))
+                }
+                onUpdateSegment={handleUpdateSegment}
+                onAddSegment={handleAddSegment}
+                onDeleteSegment={handleDeleteSegment}
+                onSeekTo={(time, segId) => {
+                  setActiveSegmentId(segId);
+                  setSeekRequest((prev) => ({ time, seq: (prev?.seq || 0) + 1 }));
+                }}
+                onSynthesizeSegment={(segId) => synthesizeSegmentById(segId)}
+                onSynthesizeAll={handleSynthesizeAll}
+              />
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'voices' && (
+          <VoiceCastPanel
+            narratorVoice={narratorVoice}
+            characters={analysis?.characters || []}
+            targetLanguage={targetLanguage}
+            onNarratorVoiceChange={handleNarratorVoiceChange}
+            onUpdateCharacter={handleUpdateCharacter}
+            onAddCharacter={handleAddCharacter}
+          />
+        )}
+
+        {activeTab === 'export' && (
+          <ExportView
+            analysis={analysis}
+            videoUrl={videoUrl}
+            videoDuration={videoDuration}
+            narratorVoice={narratorVoice}
+            targetLanguage={targetLanguage}
+            originalVolume={originalVolume}
+            voiceoverVolume={voiceoverVolume}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

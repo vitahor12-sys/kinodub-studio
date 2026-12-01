@@ -1,0 +1,6 @@
+{
+  "name": "KinoDub Studio",
+  "description": "AI-powered video recap, translation, and multi-speaker voiceover dubbing studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
