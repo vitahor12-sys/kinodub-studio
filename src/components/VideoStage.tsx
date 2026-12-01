@@ -27,6 +27,7 @@ interface VideoStageProps {
   hasAnalysis: boolean;
   originalVolume: number;
   voiceoverVolume: number;
+  subtitleScale: number;
   dubPreviewEnabled: boolean;
   onSelectFile: (file: File) => void;
   onVideoDurationLoaded: (duration: number) => void;
@@ -40,6 +41,7 @@ interface VideoStageProps {
   isEnriching: boolean;
   onOriginalVolumeChange: (vol: number) => void;
   onVoiceoverVolumeChange: (vol: number) => void;
+  onSubtitleScaleChange: (scale: number) => void;
   onToggleDubPreview: () => void;
   onTimeUpdate: (time: number) => void;
   seekRequest: { time: number; seq: number } | null;
@@ -60,6 +62,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   hasAnalysis,
   originalVolume,
   voiceoverVolume,
+  subtitleScale,
   dubPreviewEnabled,
   onSelectFile,
   onVideoDurationLoaded,
@@ -73,6 +76,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   isEnriching,
   onOriginalVolumeChange,
   onVoiceoverVolumeChange,
+  onSubtitleScaleChange,
   onToggleDubPreview,
   onTimeUpdate,
   seekRequest,
@@ -91,6 +95,13 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const [currentTime, setCurrentTime] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [playingSegmentId, setPlayingSegmentId] = useState<string | null>(null);
+  const [videoResolution, setVideoResolution] = useState<{ width: number; height: number } | null>(
+    null
+  );
+
+  useEffect(() => {
+    setVideoResolution(null);
+  }, [videoUrl]);
 
   const sortedSegments = [...segments].sort((a, b) => a.startTime - b.startTime);
   const activeSegment =
@@ -308,6 +319,22 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   };
 
   const effectiveDuration = videoDuration > 0 ? videoDuration : 1;
+  const isPortraitVideo = Boolean(
+    videoResolution && videoResolution.height > videoResolution.width
+  );
+  const videoAspect =
+    videoResolution && videoResolution.height > 0
+      ? videoResolution.width / videoResolution.height
+      : 16 / 9;
+  const renderedWidthPct =
+    videoAspect < 16 / 9 ? Math.max(24, Math.min(100, (videoAspect / (16 / 9)) * 100)) : 100;
+  const clampedSubScale = Math.max(0.45, Math.min(1.25, subtitleScale));
+  const subtitleFontSize = Number(((isPortraitVideo ? 11 : 14) * clampedSubScale).toFixed(1));
+  const subtitlePadX = Math.max(6, Math.round((isPortraitVideo ? 10 : 16) * clampedSubScale));
+  const subtitlePadY = Math.max(2, Math.round((isPortraitVideo ? 4 : 8) * clampedSubScale));
+  const subtitleMaxWidth = isPortraitVideo
+    ? `${Math.min(renderedWidthPct * 0.94, Math.max(16, renderedWidthPct * 0.9 * clampedSubScale)).toFixed(1)}%`
+    : `min(${Math.round(560 * clampedSubScale)}px, 92%)`;
 
   return (
     <section className="flex flex-col gap-4">
@@ -372,6 +399,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 if (Number.isFinite(dur) && dur > 0) {
                   onVideoDurationLoaded(dur);
                 }
+                const vw = e.currentTarget.videoWidth;
+                const vh = e.currentTarget.videoHeight;
+                if (vw > 0 && vh > 0) {
+                  setVideoResolution({ width: vw, height: vh });
+                }
               }}
               onTimeUpdate={handleVideoTimeUpdate}
               onPlay={() => setIsPlaying(true)}
@@ -389,9 +421,22 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
             {/* Synchronized Subtitle Overlay */}
             {activeSegment && (
-              <div className="pointer-events-none absolute inset-x-4 bottom-4 flex justify-center">
-                <div className="max-w-xl rounded-md bg-black/80 px-4 py-2 text-center backdrop-blur-xs">
-                  <p className="text-sm font-medium leading-snug text-white">
+              <div
+                className={`pointer-events-none absolute inset-x-2 flex justify-center ${
+                  isPortraitVideo ? 'bottom-2.5' : 'bottom-4'
+                }`}
+              >
+                <div
+                  style={{
+                    maxWidth: subtitleMaxWidth,
+                    padding: `${subtitlePadY}px ${subtitlePadX}px`,
+                  }}
+                  className="rounded-md bg-black/80 text-center backdrop-blur-xs"
+                >
+                  <p
+                    style={{ fontSize: `${subtitleFontSize}px`, lineHeight: 1.28 }}
+                    className="font-medium text-white"
+                  >
                     {activeSegment.translatedText}
                   </p>
                 </div>
@@ -467,6 +512,25 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 />
                 <span className="tabular-time w-8 text-right text-slate-300">
                   {Math.round(voiceoverVolume * 100)}%
+                </span>
+              </label>
+
+              <label
+                className="flex items-center gap-2 text-xs text-slate-400"
+                title="Resize subtitle width and height for landscape or portrait video"
+              >
+                <span className="whitespace-nowrap">Subtitle</span>
+                <input
+                  type="range"
+                  min={0.45}
+                  max={1.25}
+                  step={0.05}
+                  value={subtitleScale}
+                  onChange={(e) => onSubtitleScaleChange(Number(e.target.value))}
+                  className="h-1.5 w-16 accent-blue-500"
+                />
+                <span className="tabular-time w-9 text-right text-slate-300">
+                  {Math.round(subtitleScale * 100)}%
                 </span>
               </label>
 

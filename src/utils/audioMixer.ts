@@ -247,7 +247,8 @@ export async function exportDubbedVideoWebm(
   originalVolume: number,
   voiceoverVolume: number,
   onProgress: (percent: number) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  subtitleScale = 1
 ): Promise<Blob> {
   const tempVideo = document.createElement('video');
   tempVideo.src = videoUrl;
@@ -405,12 +406,18 @@ export async function exportDubbedVideoWebm(
         if (activeSeg) {
           const text = activeSeg.translatedText;
           ctx.save();
-          const fontSize = Math.max(16, Math.round(height * 0.032));
+          const isPortrait = height > width;
+          const clampedSubScale = Math.max(0.45, Math.min(1.25, subtitleScale));
+          const baseFont = isPortrait
+            ? Math.max(13, Math.round(width * 0.04))
+            : Math.max(15, Math.round(height * 0.032));
+          const fontSize = Math.max(10, Math.round(baseFont * clampedSubScale));
           ctx.font = `600 ${fontSize}px "DM Sans", sans-serif`;
           ctx.textAlign = 'center';
-          const paddingX = 18;
-          const paddingY = 10;
-          const maxLineWidth = width * 0.84;
+          const paddingX = Math.max(6, Math.round((isPortrait ? 12 : 18) * clampedSubScale));
+          const paddingY = Math.max(4, Math.round((isPortrait ? 7 : 10) * clampedSubScale));
+          const maxLineWidth =
+            width * (isPortrait ? 0.86 : 0.82) * Math.min(1.1, clampedSubScale);
 
           // Simple word wrap
           const words = text.split(/\s+/);

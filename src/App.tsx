@@ -32,9 +32,10 @@ export default function App() {
   const [narrationDepth, setNarrationDepth] = useState<NarrationDepth>('detailed');
   const [narratorVoice, setNarratorVoice] = useState<string>(MALE_NARRATOR_VOICES[0].id);
 
-  // Audio preview mix controls
+  // Audio & subtitle preview controls
   const [originalVolume, setOriginalVolume] = useState<number>(0.15);
   const [voiceoverVolume, setVoiceoverVolume] = useState<number>(1.0);
+  const [subtitleScale, setSubtitleScale] = useState<number>(1.0);
   const [dubPreviewEnabled, setDubPreviewEnabled] = useState<boolean>(true);
 
   // Analysis & script state
@@ -595,6 +596,7 @@ export default function App() {
                 hasAnalysis={Boolean(analysis)}
                 originalVolume={originalVolume}
                 voiceoverVolume={voiceoverVolume}
+                subtitleScale={subtitleScale}
                 dubPreviewEnabled={dubPreviewEnabled}
                 onSelectFile={handleSelectFile}
                 onVideoDurationLoaded={setVideoDuration}
@@ -608,6 +610,7 @@ export default function App() {
                 isEnriching={isEnriching}
                 onOriginalVolumeChange={setOriginalVolume}
                 onVoiceoverVolumeChange={setVoiceoverVolume}
+                onSubtitleScaleChange={setSubtitleScale}
                 onToggleDubPreview={() => setDubPreviewEnabled((v) => !v)}
                 onTimeUpdate={handleVideoTimeUpdate}
                 seekRequest={seekRequest}
@@ -685,6 +688,7 @@ export default function App() {
             targetLanguage={targetLanguage}
             originalVolume={originalVolume}
             voiceoverVolume={voiceoverVolume}
+            subtitleScale={subtitleScale}
           />
         )}
       </main>

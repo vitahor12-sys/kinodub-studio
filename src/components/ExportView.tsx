@@ -16,6 +16,7 @@ interface ExportViewProps {
   targetLanguage: string;
   originalVolume: number;
   voiceoverVolume: number;
+  subtitleScale: number;
 }
 
 function triggerDownload(blob: Blob, filename: string) {
@@ -37,6 +38,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
   targetLanguage,
   originalVolume,
   voiceoverVolume,
+  subtitleScale,
 }) => {
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
@@ -112,7 +114,8 @@ export const ExportView: React.FC<ExportViewProps> = ({
         originalVolume,
         voiceoverVolume,
         (pct) => setVideoProgress(pct),
-        controller.signal
+        controller.signal,
+        subtitleScale
       );
       triggerDownload(webmBlob, `${safeSlug}-dubbed.webm`);
       setExportStatus('Dubbed video (.webm) downloaded.');
