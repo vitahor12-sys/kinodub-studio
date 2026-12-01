@@ -96,17 +96,31 @@ export async function buildMasterVoiceoverWav(
     const gainNode = offlineCtx.createGain();
     const startAt = Math.max(0, seg.startTime);
     const nextSeg = synthesized[i + 1];
-    const maxPlayable = nextSeg ? Math.max(0.25, nextSeg.startTime - startAt - 0.04) : decoded.duration;
-    const playDuration = Math.min(decoded.duration, maxPlayable);
+    const slotWindow = Math.max(0.4, seg.endTime - startAt);
+    const hardCeiling = nextSeg
+      ? Math.max(0.4, nextSeg.startTime - startAt - 0.04)
+      : Math.max(slotWindow, decoded.duration);
+    const targetWindow = Math.min(slotWindow, hardCeiling);
+    const playbackRate =
+      decoded.duration > targetWindow
+        ? Math.min(1.32, decoded.duration / Math.max(0.35, targetWindow))
+        : 1;
 
-    if (decoded.duration > maxPlayable && playDuration > 0.15) {
-      gainNode.gain.setValueAtTime(1, startAt + Math.max(0, playDuration - 0.12));
-      gainNode.gain.linearRampToValueAtTime(0, startAt + playDuration);
+    source.playbackRate.value = playbackRate;
+    const outputDuration = decoded.duration / playbackRate;
+    const clampedOutput = Math.min(outputDuration, hardCeiling);
+
+    if (outputDuration > hardCeiling && clampedOutput > 0.15) {
+      gainNode.gain.setValueAtTime(1, startAt + Math.max(0, clampedOutput - 0.12));
+      gainNode.gain.linearRampToValueAtTime(0, startAt + clampedOutput);
     }
 
     source.connect(gainNode);
     gainNode.connect(offlineCtx.destination);
-    source.start(startAt, 0, playDuration);
+    source.start(startAt);
+    if (outputDuration > hardCeiling) {
+      source.stop(startAt + clampedOutput);
+    }
   }
 
   const rendered = await offlineCtx.startRendering();
@@ -286,7 +300,9 @@ export async function exportDubbedVideoWebm(
 
     const startPlayback = async () => {
       await audioCtx.resume();
-      const baseAudioTime = audioCtx.currentTime + 0.05;
+      recorder.start(250);
+      await tempVideo.play();
+      const baseAudioTime = audioCtx.currentTime - tempVideo.currentTime;
 
       for (let i = 0; i < decodedBuffers.length; i++) {
         const { seg, buffer } = decodedBuffers[i];
@@ -298,19 +314,37 @@ export async function exportDubbedVideoWebm(
         gain.gain.value = Math.max(0, Math.min(1.5, voiceoverVolume));
 
         const startOffset = Math.max(0, seg.startTime);
-        const maxDur = nextItem
-          ? Math.max(0.25, nextItem.seg.startTime - startOffset - 0.04)
-          : buffer.duration;
-        const playDur = Math.min(buffer.duration, maxDur);
+        const slotWindow = Math.max(0.4, seg.endTime - startOffset);
+        const hardCeiling = nextItem
+          ? Math.max(0.4, nextItem.seg.startTime - startOffset - 0.04)
+          : Math.max(slotWindow, buffer.duration);
+        const targetWindow = Math.min(slotWindow, hardCeiling);
+        const playbackRate =
+          buffer.duration > targetWindow
+            ? Math.min(1.32, buffer.duration / Math.max(0.35, targetWindow))
+            : 1;
+
+        src.playbackRate.value = playbackRate;
+        const outputDuration = buffer.duration / playbackRate;
+        const clampedOutput = Math.min(outputDuration, hardCeiling);
+        const startWhen = Math.max(audioCtx.currentTime, baseAudioTime + startOffset);
+
+        if (outputDuration > hardCeiling && clampedOutput > 0.15) {
+          gain.gain.setValueAtTime(
+            Math.max(0, Math.min(1.5, voiceoverVolume)),
+            startWhen + Math.max(0, clampedOutput - 0.12)
+          );
+          gain.gain.linearRampToValueAtTime(0, startWhen + clampedOutput);
+        }
 
         src.connect(gain);
         gain.connect(dest);
-        src.start(baseAudioTime + startOffset, 0, playDur);
+        src.start(startWhen);
+        if (outputDuration > hardCeiling) {
+          src.stop(startWhen + clampedOutput);
+        }
         scheduledSources.push(src);
       }
-
-      recorder.start(250);
-      await tempVideo.play();
 
       const drawFrame = () => {
         if (finished || tempVideo.ended) return;

@@ -81,6 +81,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const lastTriggeredSegRef = useRef<string | null>(null);
+  const lastTriggeredEndTimeRef = useRef<number>(0);
   const activeVoiceUrlRef = useRef<string | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
@@ -91,15 +92,20 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   const activeSegment =
     sortedSegments.find((s) => currentTime >= s.startTime && currentTime <= s.endTime) || null;
 
+  const stopVoiceAudio = () => {
+    if (voiceAudioRef.current) {
+      voiceAudioRef.current.pause();
+    }
+    lastTriggeredSegRef.current = null;
+    lastTriggeredEndTimeRef.current = 0;
+  };
+
   // Handle external seek requests (e.g. clicking a script row or timeline marker)
   useEffect(() => {
     if (!seekRequest || !videoRef.current) return;
     videoRef.current.currentTime = seekRequest.time;
     setCurrentTime(seekRequest.time);
-    lastTriggeredSegRef.current = null;
-    if (voiceAudioRef.current) {
-      voiceAudioRef.current.pause();
-    }
+    stopVoiceAudio();
   }, [seekRequest]);
 
   // Keep video volume synced with ducking settings
@@ -153,28 +159,86 @@ export const VideoStage: React.FC<VideoStageProps> = ({
       voiceAudioRef.current = new Audio();
     }
     const audio = voiceAudioRef.current;
+    audio.pause();
     audio.src = url;
     audio.volume = Math.max(0, Math.min(1, voiceoverVolume));
-    audio.currentTime = Math.max(0, offsetSeconds);
+    audio.preservesPitch = true;
+
+    const slotDuration = Math.max(0.4, seg.endTime - seg.startTime);
+    const estDuration = seg.audioDuration ?? slotDuration;
+    const initialFitRate =
+      estDuration > slotDuration
+        ? Math.min(1.32, estDuration / Math.max(0.35, slotDuration - 0.04))
+        : 1;
+
+    audio.onloadedmetadata = () => {
+      const actualDur =
+        Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : estDuration;
+      const fitRate =
+        actualDur > slotDuration
+          ? Math.min(1.32, actualDur / Math.max(0.35, slotDuration - 0.04))
+          : 1;
+      audio.playbackRate = fitRate;
+      const targetPos = Math.max(0, offsetSeconds * fitRate);
+      if (targetPos < actualDur - 0.05) {
+        audio.currentTime = targetPos;
+        audio.play().catch(() => {});
+      }
+    };
+
+    audio.playbackRate = initialFitRate;
+    audio.currentTime = Math.max(0, offsetSeconds * initialFitRate);
     audio.play().catch(() => {});
   };
+
+  const syncTimelineAtTime = (t: number, playing: boolean) => {
+    setCurrentTime(t);
+    onTimeUpdate(t);
+
+    if (!playing || !dubPreviewEnabled) return;
+
+    const seg = sortedSegments.find((s) => t >= s.startTime && t <= s.endTime);
+    if (seg) {
+      if (seg.id !== lastTriggeredSegRef.current) {
+        lastTriggeredSegRef.current = seg.id;
+        lastTriggeredEndTimeRef.current = seg.endTime;
+        if (seg.audioBase64) {
+          triggerSegmentVoice(seg, Math.max(0, t - seg.startTime));
+        } else if (voiceAudioRef.current && !voiceAudioRef.current.paused) {
+          voiceAudioRef.current.pause();
+        }
+      }
+    } else {
+      if (
+        voiceAudioRef.current &&
+        !voiceAudioRef.current.paused &&
+        t > lastTriggeredEndTimeRef.current + 0.15
+      ) {
+        voiceAudioRef.current.pause();
+      }
+      lastTriggeredSegRef.current = null;
+    }
+  };
+
+  // Frame-accurate A/V sync loop while video is playing
+  useEffect(() => {
+    if (!isPlaying) return;
+    let rafId = 0;
+    const tick = () => {
+      const vid = videoRef.current;
+      if (vid && !vid.paused && !vid.ended) {
+        syncTimelineAtTime(vid.currentTime, true);
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  });
 
   const handleVideoTimeUpdate = () => {
     const vid = videoRef.current;
     if (!vid) return;
-    const t = vid.currentTime;
-    setCurrentTime(t);
-    onTimeUpdate(t);
-
-    if (!vid.paused && dubPreviewEnabled) {
-      const seg = sortedSegments.find((s) => t >= s.startTime && t <= s.endTime);
-      if (seg && seg.id !== lastTriggeredSegRef.current && seg.audioBase64) {
-        lastTriggeredSegRef.current = seg.id;
-        triggerSegmentVoice(seg, Math.max(0, t - seg.startTime));
-      } else if (!seg) {
-        lastTriggeredSegRef.current = null;
-      }
-    }
+    syncTimelineAtTime(vid.currentTime, !vid.paused);
   };
 
   const handlePlayPause = () => {
@@ -392,8 +456,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
                 const seekTo = ratio * effectiveDuration;
                 videoRef.current.currentTime = seekTo;
-                setCurrentTime(seekTo);
-                lastTriggeredSegRef.current = null;
+                stopVoiceAudio();
+                syncTimelineAtTime(seekTo, !videoRef.current.paused);
               }}
             >
               {sortedSegments.map((seg) => {
@@ -419,8 +483,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                       ev.stopPropagation();
                       if (!videoRef.current) return;
                       videoRef.current.currentTime = seg.startTime;
-                      setCurrentTime(seg.startTime);
-                      lastTriggeredSegRef.current = null;
+                      stopVoiceAudio();
+                      syncTimelineAtTime(seg.startTime, !videoRef.current.paused);
                     }}
                     style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                     className={`absolute top-1 bottom-1 rounded-xs border text-left transition-opacity ${colorClass} ${

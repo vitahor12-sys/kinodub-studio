@@ -170,35 +170,35 @@ function getDepthDirective(depth: string, durationSeconds: number): string {
   switch (depth) {
     case 'continuous': {
       const targetSegs = hasDur
-        ? `Aim for roughly ${Math.max(5, Math.round(durationSeconds / 3.5))} to ${Math.max(8, Math.round(durationSeconds / 2.5))} segments`
+        ? `Aim for roughly ${Math.max(5, Math.round(durationSeconds / 3.5))} to ${Math.max(8, Math.round(durationSeconds / 2.5))} segments spanning 0.0s to ${durationSeconds.toFixed(1)}s`
         : 'Break every 2.5–4.5 seconds of action into detailed segments';
       return [
         'NARRATION DEPTH — CONTINUOUS PLAY-BY-PLAY:',
-        `- Cover 94%–98% of the entire video duration from 0.0s to the final second. ${targetSegs}.`,
-        '- Leave almost NO silent gaps between segments (keep pauses between 0.08s and 0.35s). Never skip silent acting, walking, glances, tension-building shots, or scene transitions.',
-        '- Describe micro-actions, facial expressions, body language, environmental cues, and inner motivations in vivid detail, explicitly linking each beat to what just happened and what follows.',
+        `- Cover 94%–98% of the entire video duration from 0.0s all the way to the very last second. ${targetSegs}.`,
+        '- Leave almost NO silent gaps between segments (keep pauses between 0.08s and 0.35s). Never stop early and never skip silent acting, walking, glances, tension-building shots, or scene transitions.',
+        '- Describe micro-actions, facial expressions, body language, AND every important object/item/prop on screen (e.g., phones, letters, keys, weapons, vehicles, doors, furniture, lighting, clothing, background clues) and how characters interact with them.',
       ].join('\n');
     }
     case 'balanced': {
       const targetSegs = hasDur
-        ? `Aim for roughly ${Math.max(3, Math.round(durationSeconds / 7))} to ${Math.max(5, Math.round(durationSeconds / 5))} segments`
+        ? `Aim for roughly ${Math.max(3, Math.round(durationSeconds / 7))} to ${Math.max(5, Math.round(durationSeconds / 5))} segments spanning 0.0s to ${durationSeconds.toFixed(1)}s`
         : 'Cover each major scene beat cleanly';
       return [
         'NARRATION DEPTH — BALANCED RECAP:',
-        `- Cover 70%–82% of the video timeline. ${targetSegs}.`,
-        '- Keep transitions smooth and connected while leaving brief breathing room for impactful background sound.',
+        `- Cover 70%–82% of the video timeline from start through the final scene. ${targetSegs}.`,
+        '- Describe key character actions and important objects/props while leaving brief breathing room for impactful background sound.',
       ].join('\n');
     }
     case 'detailed':
     default: {
       const targetSegs = hasDur
-        ? `Aim for roughly ${Math.max(4, Math.round(durationSeconds / 5))} to ${Math.max(7, Math.round(durationSeconds / 3.5))} segments`
+        ? `Aim for roughly ${Math.max(4, Math.round(durationSeconds / 5))} to ${Math.max(7, Math.round(durationSeconds / 3.5))} segments spanning 0.0s to ${durationSeconds.toFixed(1)}s`
         : 'Break every 3.5–6 seconds of visual action or dialogue into rich segments';
       return [
         'NARRATION DEPTH — DETAILED STORY FLOW:',
-        `- Cover 88%–95% of the entire video duration from 0.0s through the final second so the narration matches the full length of the acted video. ${targetSegs}.`,
-        '- Keep gaps between consecutive segments small (typically 0.15s–0.6s, never exceeding 1.2s during active scenes). Do NOT leave long stretches of silent acting un-narrated.',
-        '- Never write bare 1-line labels like "He walks in." Instead, write 2–3 vivid, flowing sentences (or well-paced multi-clause storytelling) per narration window describing who is acting, their expressions/intent, what visually happens, and how this moment connects seamlessly from the previous scene to the next.',
+        `- Cover 88%–96% of the entire video duration from 0.0s ALL THE WAY through the very final second so the narration matches the full length of the acted video. ${targetSegs}.`,
+        '- Keep gaps between consecutive segments small (typically 0.15s–0.6s, never exceeding 1.2s during active scenes). Do NOT stop early before the ending and do NOT leave stretches of silent acting un-narrated.',
+        '- Never write bare 1-line labels like "He walks in." Instead, write vivid, flowing narration per window describing WHO is acting, their facial expressions/gestures, WHAT objects/items/props and surroundings appear on screen, and HOW this moment connects seamlessly from the previous scene to the next.',
       ].join('\n');
     }
   }
@@ -474,21 +474,22 @@ async function startServer() {
           : 'Analyze the video continuously from 0.0 seconds through the very final second.';
 
       const prompt = [
-        `Analyze this video exhaustively frame-by-frame and audio-by-audio from start to finish.`,
+        `Analyze this video exhaustively frame-by-frame and audio-by-audio from 0.0s ALL THE WAY until the very final second.`,
         durationNote,
         `Target narration & dialogue language: ${targetLanguage}.`,
         `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
         '',
         getDepthDirective(narrationDepth, durationHint),
         '',
-        'Rules for a continuous, rich, connected timeline script:',
-        '1. Chronological & Gap-Free Coverage: Cover the ENTIRE video from near 0.0s to the end with strictly non-overlapping startTime and endTime (in seconds). Do NOT summarize an entire 15-second scene in a tiny 2-second line that leaves 13 seconds of silence. Instead, break longer acting sequences into consecutive 3.5–7.5 second beats so the voiceover keeps pace with the acted video.',
-        '2. Narrator Role ("narration"): Use segmentType "narration" for storytelling, visual action breakdown, facial expressions, emotional tension, setting shifts, and transitions before/after dialogue. For ALL "narration" segments, speakerName MUST be "Narrator" and speakerGender MUST be "Male".',
-        '3. Seamless Story Continuity: Write the narration as one continuous, engaging story—NOT disconnected bullet captions. Connect every segment smoothly to the previous and next moment using natural cause-and-effect, temporal flow, and suspenseful storytelling connectors in ' + targetLanguage + '.',
-        '4. Character Dialogue ("dialogue"): Use segmentType "dialogue" when characters speak key on-screen lines. Identify a consistent character name and accurate speakerGender ("Male" or "Female"). Immediately follow silent reactions or post-dialogue consequences with a "narration" beat so the story never stalls.',
-        '5. Rich Visual & Source Context: In sceneVisual, describe the setting, character posture, facial expression, and physical action in detail (at least 1–2 descriptive sentences). In originalDialogue, transcribe or summarize the spoken foreign-language audio (or "[Visual Action — silent beat]" if silent).',
-        `6. Paced Spoken Density in ${targetLanguage}: Write natural, vivid, idiomatic ${targetLanguage} storytelling (avoid stiff word-for-word translation). Fill each segment's (endTime - startTime) window comfortably at a natural speaking pace (~2.3–2.8 words/sec in English, or natural equivalent pacing in ${targetLanguage}) so the narration feels full, descriptive, and synchronized with the video.`,
-        '7. Expressive Direction: Provide a specific emotionStyle (e.g., "Suspenseful, steady cinematic narrator", "Urgent whisper", "Shocked confrontation") to guide Text-to-Speech delivery.',
+        'Rules for a continuous, synchronized, object-and-action-rich timeline script:',
+        '1. Full Start-to-Finish Coverage (Zero Early Cutoff): Cover the ENTIRE video from near 0.0s ALL THE WAY to the final second (' + (durationHint > 0 ? `${durationHint.toFixed(1)}s` : 'end of video') + ') with strictly non-overlapping startTime and endTime (in seconds). Do NOT stop halfway or skip the ending. Break longer acting sequences into consecutive 3.5–7.5 second beats so narration continues steadily until the video ends.',
+        '2. Character Actions & Objects/Items on Screen: In EVERY narration segment, vividly describe BOTH what the characters are doing (movement, posture, gaze, facial expression, reaction) AND the concrete objects/items/props/environment visible on screen (e.g., bags, phones, documents, weapons, tools, vehicles, tables, doors, clothing, lighting, background details) and how characters interact with them.',
+        '3. Narrator Role ("narration"): Use segmentType "narration" for storytelling, action/object description, emotional tension, setting shifts, and transitions before/after dialogue. For ALL "narration" segments, speakerName MUST be "Narrator" and speakerGender MUST be "Male".',
+        '4. Seamless Story Continuity: Write the narration as one continuous, engaging story—NOT disconnected bullet captions. Connect every segment smoothly to the previous and next moment using natural cause-and-effect, temporal flow, and suspenseful storytelling connectors in ' + targetLanguage + '.',
+        '5. Character Dialogue ("dialogue"): Use segmentType "dialogue" when characters speak key on-screen lines. Identify a consistent character name and accurate speakerGender ("Male" or "Female"). Immediately follow silent reactions or post-dialogue consequences with a "narration" beat.',
+        '6. Strict Audio-Visual Synchronization & Pacing: Anchor every startTime and endTime to the exact second that visual beat or spoken line happens on screen. Calibrate translatedText word count strictly to (endTime - startTime) at a natural spoken pace (~2.2–2.6 words/sec in English, or equivalent natural spoken length in ' + targetLanguage + ') so the voiceover never falls behind or drifts out of sync with the video frames.',
+        '7. Rich Visual & Source Context: In sceneVisual, list the characters, actions, objects/props, and setting in detail. In originalDialogue, transcribe or summarize the spoken foreign-language audio (or "[Visual Action — silent beat]" if silent).',
+        '8. Expressive Direction: Provide a specific emotionStyle (e.g., "Suspenseful, steady cinematic narrator", "Urgent whisper", "Shocked confrontation") to guide Text-to-Speech delivery.',
       ].join('\n');
 
       const response = await withModelFallback(ANALYSIS_MODELS, (model) =>
@@ -606,21 +607,122 @@ async function startServer() {
 
       const effectiveDuration =
         durationHint > 0 ? durationHint : Number(parsed.videoDurationSeconds || 0);
-      const rawChars = Array.isArray(parsed.characters) ? parsed.characters : [];
-      const rawSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
-      const { characters, segments } = normalizeCharactersAndSegments(
+      const rawChars: unknown[] = Array.isArray(parsed.characters) ? parsed.characters : [];
+      const collectedSegments: unknown[] = Array.isArray(parsed.segments) ? [...parsed.segments] : [];
+
+      let normalized = normalizeCharactersAndSegments(
         rawChars,
-        rawSegments,
+        collectedSegments,
         effectiveDuration
       );
+
+      // If Gemini stopped early before the end of the video, run up to 2 continuation passes
+      for (let pass = 0; pass < 2 && effectiveDuration > 0; pass++) {
+        const lastSeg = normalized.segments[normalized.segments.length - 1];
+        const lastEnd = lastSeg ? lastSeg.endTime : 0;
+        if (lastEnd >= effectiveDuration - 2.2) {
+          break;
+        }
+
+        const continuationPrompt = [
+          `You stopped early at ${lastEnd.toFixed(2)}s, but the video continues until ${effectiveDuration.toFixed(2)}s.`,
+          `Analyze the remaining video strictly from ${lastEnd.toFixed(2)}s all the way to the exact end at ${effectiveDuration.toFixed(2)}s.`,
+          `Target narration & dialogue language: ${targetLanguage}.`,
+          `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
+          lastSeg
+            ? `Continue seamlessly right after the previous beat ("${lastSeg.translatedText}") so the story flows uninterrupted.`
+            : '',
+          'Rules:',
+          `1. Generate chronological, non-overlapping segments starting at or after ${(lastEnd + 0.1).toFixed(2)}s and covering all the way up to ${effectiveDuration.toFixed(2)}s.`,
+          '2. Describe BOTH character actions (movements, expressions, interactions) AND all visible objects/props/items/setting details in the remaining footage.',
+          '3. Keep segmentType "narration" strictly speakerName "Narrator" (Male) and use "dialogue" for spoken character lines.',
+          `4. Match translatedText spoken length strictly to each (endTime - startTime) window in natural ${targetLanguage} so audio stays synchronized with the visuals.`,
+        ]
+          .filter(Boolean)
+          .join('\n');
+
+        const contResponse = await withModelFallback(ANALYSIS_MODELS, (model) =>
+          ai.models.generateContent({
+            model,
+            contents: [
+              createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
+              { text: continuationPrompt },
+            ],
+            config: {
+              systemInstruction:
+                'You are an expert film recap storyteller and multimodal video analyst. Continue the synchronized timeline from the given timestamp until the exact final second of the video. Output strictly valid JSON matching the schema.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  characters: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        name: { type: Type.STRING },
+                        gender: { type: Type.STRING },
+                        description: { type: Type.STRING },
+                      },
+                      required: ['name', 'gender', 'description'],
+                    },
+                  },
+                  segments: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        startTime: { type: Type.NUMBER },
+                        endTime: { type: Type.NUMBER },
+                        segmentType: { type: Type.STRING },
+                        speakerName: { type: Type.STRING },
+                        speakerGender: { type: Type.STRING },
+                        sceneVisual: { type: Type.STRING },
+                        originalDialogue: { type: Type.STRING },
+                        translatedText: { type: Type.STRING },
+                        emotionStyle: { type: Type.STRING },
+                      },
+                      required: [
+                        'startTime',
+                        'endTime',
+                        'segmentType',
+                        'speakerName',
+                        'speakerGender',
+                        'sceneVisual',
+                        'originalDialogue',
+                        'translatedText',
+                        'emotionStyle',
+                      ],
+                    },
+                  },
+                },
+                required: ['segments'],
+              },
+            },
+          })
+        );
+
+        const contParsed = JSON.parse((contResponse.text ?? '{}').trim());
+        const contChars = Array.isArray(contParsed.characters) ? contParsed.characters : [];
+        const contSegs = Array.isArray(contParsed.segments) ? contParsed.segments : [];
+        if (contSegs.length === 0) break;
+
+        rawChars.push(...contChars);
+        collectedSegments.push(...contSegs);
+        normalized = normalizeCharactersAndSegments(
+          rawChars,
+          collectedSegments,
+          effectiveDuration
+        );
+      }
 
       res.json({
         title: String(parsed.title || 'Untitled Video Recap'),
         detectedSourceLanguage: String(parsed.detectedSourceLanguage || 'Foreign Language'),
         synopsis: String(parsed.synopsis || ''),
         videoDurationSeconds: effectiveDuration,
-        characters,
-        segments,
+        characters: normalized.characters,
+        segments: normalized.segments,
       });
     } catch (err) {
       const { status, message } = getErrorMessage(err);
@@ -775,8 +877,8 @@ async function startServer() {
         }));
 
       const prompt = [
-        `Expand and seamlessly connect this movie-recap script in ${lang} so the narration matches the richness and continuous flow of the acted video.`,
-        durationLimit > 0 ? `Total video duration: ${durationLimit.toFixed(1)} seconds.` : '',
+        `Expand and seamlessly connect this movie-recap script in ${lang} ALL THE WAY to the end of the video so the narration matches the visuals and continuous flow of the acted video.`,
+        durationLimit > 0 ? `Total video duration: ${durationLimit.toFixed(1)} seconds (must reach near ${durationLimit.toFixed(1)}s).` : '',
         `Source language: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
         `Tone directive: ${getToneDirective(tone)}`,
         getDepthDirective(depth === 'balanced' ? 'detailed' : depth, durationLimit),
@@ -784,10 +886,10 @@ async function startServer() {
         `Synopsis: ${String(synopsis || '')}`,
         '',
         'Your task:',
-        '1. Enrich thin narration lines with vivid descriptions of character expressions, actions, emotional stakes, and cause-and-effect storytelling links from the previous beat to the next.',
-        '2. Fill large un-narrated gaps (>= 1.5s) between segments or before the video ends by either extending adjacent narration time windows or inserting new bridging "narration" segments (speakerName: "Narrator", speakerGender: "Male") that maintain continuous story flow.',
-        '3. Keep all existing "dialogue" segments accurate to their speakerName, speakerGender, and timecode (you may add narration setup before or reaction commentary after dialogue).',
-        `4. Write every translatedText in natural, engaging, idiomatic ${lang} paced cleanly for its (endTime - startTime) speaking window.`,
+        '1. Enrich thin narration lines with vivid descriptions of BOTH character actions/expressions AND visible objects/items/props/settings (derived from sceneVisual and story context), with cause-and-effect storytelling links from beat to beat.',
+        `2. Fill un-narrated gaps (>= 1.2s) between segments AND extend all the way to the end (${durationLimit > 0 ? `${durationLimit.toFixed(1)}s` : 'final second'}) by extending adjacent narration windows or inserting bridging "narration" segments (speakerName: "Narrator", speakerGender: "Male").`,
+        '3. Keep all existing "dialogue" segments accurate to their speakerName, speakerGender, and exact timestamp.',
+        `4. Strictly pace every translatedText to fit inside its (endTime - startTime) window at a natural speaking speed in ${lang} so audio and visuals stay perfectly synchronized.`,
         '5. Ensure startTime and endTime are strictly chronological, non-overlapping, and within [0, videoDuration].',
         `Existing Script JSON:\n${JSON.stringify(compactInput)}`,
       ]
