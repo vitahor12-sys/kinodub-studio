@@ -352,7 +352,7 @@ function normalizeCharactersAndSegments(
     .filter((s) => s.translatedText.length > 0)
     .sort((a, b) => a.startTime - b.startTime);
 
-  // Resolve any accidental overlaps cleanly while letting each scene finish naturally
+  // Resolve any accidental overlaps cleanly while keeping segments anchored to video picture timestamps
   const stabilized: NormalizedSegment[] = [];
   for (const seg of mapped) {
     if (stabilized.length === 0) {
@@ -360,16 +360,22 @@ function normalizeCharactersAndSegments(
       continue;
     }
     const prev = stabilized[stabilized.length - 1];
-    if (seg.startTime < prev.endTime + 0.15) {
-      const shiftedStart = Number((prev.endTime + 0.15).toFixed(2));
-      if (maxDur > 0 && shiftedStart >= maxDur - 0.4) {
-        continue;
+    if (seg.startTime < prev.endTime + 0.08) {
+      if (seg.startTime >= prev.startTime + 0.9) {
+        prev.endTime = Number((seg.startTime - 0.08).toFixed(2));
+      } else {
+        const shiftedStart = Number((prev.endTime + 0.08).toFixed(2));
+        if (maxDur > 0 && shiftedStart >= maxDur - 0.4) {
+          continue;
+        }
+        seg.startTime = shiftedStart;
+        seg.endTime = Number(
+          Math.max(
+            seg.startTime + 0.8,
+            maxDur > 0 ? Math.min(maxDur, seg.endTime) : seg.endTime
+          ).toFixed(2)
+        );
       }
-      const origDur = Math.max(0.8, seg.endTime - seg.startTime);
-      seg.startTime = shiftedStart;
-      seg.endTime = Number(
-        (maxDur > 0 ? Math.min(maxDur, shiftedStart + origDur) : shiftedStart + origDur).toFixed(2)
-      );
     }
     stabilized.push(seg);
   }

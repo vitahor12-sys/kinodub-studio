@@ -65,6 +65,92 @@ function encodeWavFromAudioBuffer(buffer: AudioBuffer): Blob {
   return new Blob([wavBuffer], { type: 'audio/wav' });
 }
 
+// Pitch-preserving WSOLA time-scale modification for mono Float32Array PCM.
+// Compresses audio cleanly when rate > 1.02 so 100% of spoken words finish inside slotDuration.
+function timeStretchMonoPcm(input: Float32Array, sampleRate: number, rate: number): Float32Array {
+  if (rate <= 1.02 || input.length < 2048) {
+    return input;
+  }
+
+  const winSize = Math.min(1024, Math.max(256, Math.round(sampleRate * 0.042)));
+  const hs = Math.floor(winSize / 4);
+  const ha = Math.max(1, Math.round(hs * rate));
+  const searchRadius = Math.floor(hs / 2);
+
+  const outLen = Math.max(winSize, Math.round(input.length / rate));
+  const output = new Float32Array(outLen);
+  const norm = new Float32Array(outLen);
+
+  // Hann window
+  const hann = new Float32Array(winSize);
+  for (let i = 0; i < winSize; i++) {
+    hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (winSize - 1)));
+  }
+
+  // Copy initial frame
+  for (let i = 0; i < Math.min(winSize, outLen, input.length); i++) {
+    output[i] += input[i] * hann[i];
+    norm[i] += hann[i];
+  }
+
+  let outPos = hs;
+  let inPos = ha;
+
+  while (outPos + winSize <= outLen && inPos + winSize + searchRadius < input.length) {
+    // Find best waveform alignment near inPos matching the overlap tail at outPos
+    let bestOffset = 0;
+    let bestCorr = -Infinity;
+    const compareLen = Math.min(hs, winSize);
+
+    for (let delta = -searchRadius; delta <= searchRadius; delta += 4) {
+      const candStart = inPos + delta;
+      if (candStart < 0 || candStart + winSize >= input.length) continue;
+
+      let corr = 0;
+      for (let j = 0; j < compareLen; j += 2) {
+        corr += output[outPos + j] * input[candStart + j];
+      }
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestOffset = delta;
+      }
+    }
+
+    const chosenIn = Math.max(0, Math.min(input.length - winSize, inPos + bestOffset));
+    for (let i = 0; i < winSize; i++) {
+      output[outPos + i] += input[chosenIn + i] * hann[i];
+      norm[outPos + i] += hann[i];
+    }
+
+    outPos += hs;
+    inPos += ha;
+  }
+
+  for (let i = 0; i < outLen; i++) {
+    if (norm[i] > 1e-4) {
+      output[i] /= norm[i];
+    }
+  }
+
+  return output;
+}
+
+function fitAudioBufferToSlot(
+  ctx: BaseAudioContext,
+  buffer: AudioBuffer,
+  targetDuration: number
+): AudioBuffer {
+  if (buffer.duration <= targetDuration + 0.02) {
+    return buffer;
+  }
+  const rate = Math.min(3.5, buffer.duration / Math.max(0.25, targetDuration - 0.02));
+  const inputPcm = buffer.getChannelData(0);
+  const stretchedPcm = timeStretchMonoPcm(inputPcm, buffer.sampleRate, rate);
+  const outBuf = ctx.createBuffer(1, stretchedPcm.length, buffer.sampleRate);
+  outBuf.copyToChannel(new Float32Array(stretchedPcm), 0);
+  return outBuf;
+}
+
 export async function buildMasterVoiceoverWav(
   segments: RecapSegment[],
   videoDuration: number
@@ -78,44 +164,30 @@ export async function buildMasterVoiceoverWav(
   }
 
   const sampleRate = 24000;
-  const MAX_SCENE_DELAY = 6.0;
-  const MIN_SCENE_GAP = 0.18;
-
-  // Compute exact sequential schedule: finish current TTS before inter-scene delay (<= 6s)
-  const decodedList: { seg: RecapSegment; buffer: AudioBuffer; startAt: number }[] = [];
-  const tempCtx = new OfflineAudioContext(1, sampleRate, sampleRate);
-  let prevFinish = 0;
-  let hasPrev = false;
-
-  for (const seg of synthesized) {
-    if (!seg.audioBase64) continue;
-    const decoded = await tempCtx.decodeAudioData(base64ToArrayBuffer(seg.audioBase64));
-    let startAt = Math.max(0, seg.startTime);
-    if (hasPrev) {
-      if (startAt < prevFinish + MIN_SCENE_GAP) {
-        startAt = prevFinish + MIN_SCENE_GAP;
-      } else if (startAt - prevFinish > MAX_SCENE_DELAY) {
-        startAt = prevFinish + MAX_SCENE_DELAY;
-      }
-    }
-    prevFinish = startAt + decoded.duration;
-    hasPrev = true;
-    decodedList.push({ seg, buffer: decoded, startAt });
-  }
-
-  const maxScheduledEnd = decodedList.reduce(
-    (max, item) => Math.max(max, item.startAt + item.buffer.duration),
-    0
-  );
-  const totalSeconds = Math.max(videoDuration || 0, maxScheduledEnd, 1);
+  const maxSegEnd = synthesized.reduce((m, s) => Math.max(m, s.endTime), 0);
+  // Master WAV total length matches the exact video duration!
+  const totalSeconds = videoDuration > 0 ? videoDuration : Math.max(maxSegEnd, 1);
 
   const offlineCtx = new OfflineAudioContext(1, Math.ceil(totalSeconds * sampleRate), sampleRate);
 
-  for (const item of decodedList) {
+  for (let i = 0; i < synthesized.length; i++) {
+    const seg = synthesized[i];
+    if (!seg.audioBase64) continue;
+    const decoded = await offlineCtx.decodeAudioData(base64ToArrayBuffer(seg.audioBase64));
+
+    const startAt = Math.max(0, Math.min(seg.startTime, Math.max(0, totalSeconds - 0.35)));
+    const nextSeg = synthesized[i + 1];
+    const nextBoundary = nextSeg ? Math.min(totalSeconds, nextSeg.startTime - 0.05) : totalSeconds;
+    const slotEnd = Math.min(seg.endTime, nextBoundary, totalSeconds);
+    const slotWindow = Math.max(0.35, slotEnd - startAt);
+
+    // Speed-fit with pitch preservation if TTS is longer than the video scene slot
+    const fittedBuffer = fitAudioBufferToSlot(offlineCtx, decoded, slotWindow);
+
     const source = offlineCtx.createBufferSource();
-    source.buffer = item.buffer;
+    source.buffer = fittedBuffer;
     source.connect(offlineCtx.destination);
-    source.start(item.startAt);
+    source.start(startAt);
   }
 
   const rendered = await offlineCtx.startRendering();
@@ -298,29 +370,23 @@ export async function exportDubbedVideoWebm(
       await tempVideo.play();
       const baseAudioTime = audioCtx.currentTime - tempVideo.currentTime;
 
-      const MAX_SCENE_DELAY = 6.0;
-      const MIN_SCENE_GAP = 0.18;
-      let prevFinish = 0;
-      let hasPrev = false;
-
       for (let i = 0; i < decodedBuffers.length; i++) {
         const { seg, buffer } = decodedBuffers[i];
+        const nextItem = decodedBuffers[i + 1];
+
+        const startOffset = Math.max(0, Math.min(seg.startTime, Math.max(0, duration - 0.35)));
+        const nextBoundary = nextItem
+          ? Math.min(duration, nextItem.seg.startTime - 0.05)
+          : duration;
+        const slotEnd = Math.min(seg.endTime, nextBoundary, duration);
+        const slotWindow = Math.max(0.35, slotEnd - startOffset);
+
+        const fittedBuffer = fitAudioBufferToSlot(audioCtx, buffer, slotWindow);
         const src = audioCtx.createBufferSource();
-        src.buffer = buffer;
+        src.buffer = fittedBuffer;
 
         const gain = audioCtx.createGain();
         gain.gain.value = Math.max(0, Math.min(1.5, voiceoverVolume));
-
-        let startOffset = Math.max(0, seg.startTime);
-        if (hasPrev) {
-          if (startOffset < prevFinish + MIN_SCENE_GAP) {
-            startOffset = prevFinish + MIN_SCENE_GAP;
-          } else if (startOffset - prevFinish > MAX_SCENE_DELAY) {
-            startOffset = prevFinish + MAX_SCENE_DELAY;
-          }
-        }
-        prevFinish = startOffset + buffer.duration;
-        hasPrev = true;
 
         const startWhen = Math.max(audioCtx.currentTime, baseAudioTime + startOffset);
         src.connect(gain);

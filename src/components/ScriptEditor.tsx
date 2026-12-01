@@ -115,11 +115,19 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
               <span className="tabular-time">
                 {synthesizedCount}/{segments.length} voiced
               </span>
-              {coveragePct !== null && (
+              {analysis.videoDurationSeconds > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="tabular-time text-blue-300">
-                    {coveragePct}% timeline covered
+                    {formatTimecode(
+                      segments.length > 0
+                        ? Math.min(
+                            analysis.videoDurationSeconds,
+                            segments[segments.length - 1].endTime
+                          )
+                        : 0
+                    )}{' '}
+                    / {formatTimecode(analysis.videoDurationSeconds)} ({coveragePct ?? 0}% active)
                   </span>
                 </>
               )}
@@ -247,8 +255,18 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                       ({slotDuration.toFixed(1)}s)
                     </span>
                     {seg.audioDuration && (
-                      <span className="tabular-time text-[11px] text-emerald-300">
-                        · TTS {seg.audioDuration.toFixed(1)}s
+                      <span
+                        className={`tabular-time text-[11px] ${
+                          seg.audioDuration > slotDuration + 0.05
+                            ? 'text-amber-300'
+                            : 'text-emerald-300'
+                        }`}
+                      >
+                        {seg.audioDuration > slotDuration + 0.05
+                          ? `· TTS ${seg.audioDuration.toFixed(1)}s (${(
+                              seg.audioDuration / Math.max(0.3, slotDuration - 0.04)
+                            ).toFixed(2)}x → ${slotDuration.toFixed(1)}s)`
+                          : `· TTS ${seg.audioDuration.toFixed(1)}s (1.0x)`}
                       </span>
                     )}
                   </div>

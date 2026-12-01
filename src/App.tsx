@@ -244,38 +244,35 @@ export default function App() {
     return getDefaultVoiceForGender(seg.speakerGender);
   };
 
-  const alignSegmentsAfterTts = (segments: RecapSegment[]): RecapSegment[] => {
+  const clampSegmentsToVideo = (segments: RecapSegment[], maxDuration: number): RecapSegment[] => {
     const sorted = [...segments].sort((a, b) => a.startTime - b.startTime);
-    const MAX_SCENE_DELAY = 6.0;
-    const MIN_SCENE_GAP = 0.2;
-
+    const hasDur = Number.isFinite(maxDuration) && maxDuration > 0;
     const aligned: RecapSegment[] = [];
-    for (let i = 0; i < sorted.length; i++) {
-      const seg = { ...sorted[i] };
-      const prev = aligned[i - 1];
 
-      if (prev) {
-        const prevTtsFinish = prev.audioDuration
-          ? Number((prev.startTime + prev.audioDuration).toFixed(2))
-          : prev.endTime;
-
-        if (seg.startTime < prevTtsFinish + MIN_SCENE_GAP) {
-          const origDur = Math.max(0.8, seg.endTime - seg.startTime);
-          seg.startTime = Number((prevTtsFinish + MIN_SCENE_GAP).toFixed(2));
-          seg.endTime = Number((seg.startTime + origDur).toFixed(2));
-        } else if (seg.startTime - prevTtsFinish > MAX_SCENE_DELAY) {
-          const origDur = Math.max(0.8, seg.endTime - seg.startTime);
-          seg.startTime = Number((prevTtsFinish + MAX_SCENE_DELAY).toFixed(2));
-          seg.endTime = Number((seg.startTime + origDur).toFixed(2));
-        }
-      }
-
-      if (seg.audioDuration && seg.audioDuration > 0) {
+    for (let idx = 0; idx < sorted.length; idx++) {
+      const seg = { ...sorted[idx] };
+      if (hasDur) {
+        seg.startTime = Number(Math.max(0, Math.min(seg.startTime, maxDuration - 0.5)).toFixed(2));
         seg.endTime = Number(
-          Math.max(seg.endTime, seg.startTime + seg.audioDuration).toFixed(2)
+          Math.max(seg.startTime + 0.5, Math.min(seg.endTime, maxDuration)).toFixed(2)
         );
       }
-
+      if (idx > 0) {
+        const prev = aligned[idx - 1];
+        if (seg.startTime < prev.endTime + 0.08) {
+          if (seg.startTime >= prev.startTime + 0.9) {
+            prev.endTime = Number((seg.startTime - 0.08).toFixed(2));
+          } else {
+            seg.startTime = Number((prev.endTime + 0.08).toFixed(2));
+            seg.endTime = Number(
+              Math.max(
+                seg.startTime + 0.5,
+                hasDur ? Math.min(seg.endTime, maxDuration) : seg.endTime
+              ).toFixed(2)
+            );
+          }
+        }
+      }
       aligned.push(seg);
     }
 
@@ -319,6 +316,7 @@ export default function App() {
 
       setAnalysis((prev) => {
         if (!prev) return prev;
+        const maxDur = videoDuration > 0 ? videoDuration : prev.videoDurationSeconds;
         const updatedSegments = prev.segments.map((s) =>
           s.id === segId
             ? {
@@ -332,7 +330,7 @@ export default function App() {
         );
         return {
           ...prev,
-          segments: alignSegmentsAfterTts(updatedSegments),
+          segments: clampSegmentsToVideo(updatedSegments, maxDur),
         };
       });
     } catch (err) {

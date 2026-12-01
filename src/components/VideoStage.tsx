@@ -181,7 +181,14 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     audio.pause();
     audio.src = url;
     audio.volume = Math.max(0, Math.min(1, voiceoverVolume));
-    audio.playbackRate = 1;
+    audio.preservesPitch = true;
+
+    const slotDuration = Math.max(0.35, seg.endTime - seg.startTime);
+    const estDuration = seg.audioDuration ?? slotDuration;
+    const computeFitRate = (dur: number) =>
+      dur > slotDuration
+        ? Math.min(3.5, Math.max(1, dur / Math.max(0.3, slotDuration - 0.04)))
+        : 1;
 
     isVoicePlayingRef.current = true;
     playingSegmentRef.current = seg;
@@ -197,18 +204,25 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
     audio.onended = finishHandler;
     audio.onloadedmetadata = () => {
-      const actualDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
-      if (actualDur > 0 && offsetSeconds >= actualDur - 0.05) {
+      const actualDur =
+        Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : estDuration;
+      const fitRate = computeFitRate(actualDur);
+      audio.preservesPitch = true;
+      audio.playbackRate = fitRate;
+      const targetPos = Math.max(0, offsetSeconds * fitRate);
+      if (actualDur > 0 && targetPos >= actualDur - 0.04) {
         finishHandler();
         return;
       }
-      audio.currentTime = Math.max(0, offsetSeconds);
+      audio.currentTime = targetPos;
       audio.play().catch(() => {
         finishHandler();
       });
     };
 
-    audio.currentTime = Math.max(0, offsetSeconds);
+    const initialRate = computeFitRate(estDuration);
+    audio.playbackRate = initialRate;
+    audio.currentTime = Math.max(0, offsetSeconds * initialRate);
     audio.play().catch(() => {});
   };
 
@@ -218,18 +232,17 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
     if (!playing || !dubPreviewEnabled) return;
 
-    // Never cut off the current Scene's TTS before it finishes playing!
+    // Wait for current Scene's TTS to finish before moving on
     if (isVoicePlayingRef.current) {
       return;
     }
 
-    // Find the next uncompleted scene ready to play at time t
-    // Also enforce max 6.0s scene-to-scene delay after the previous TTS finished
+    // Trigger next scene right on its picture startTime (or after <= 6s max delay)
     const nextReadySeg = sortedSegments.find((s) => {
       if (completedSegIdsRef.current.has(s.id) || s.id === lastTriggeredSegRef.current) {
         return false;
       }
-      const reachedScheduledStart = t >= s.startTime && t <= s.endTime + 0.5;
+      const reachedScheduledStart = t >= s.startTime && t <= s.endTime + 0.4;
       const delayExceeded =
         lastTtsFinishedAtRef.current !== null &&
         t >= lastTtsFinishedAtRef.current + 6.0 &&
