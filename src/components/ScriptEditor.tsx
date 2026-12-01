@@ -246,9 +246,9 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                     <span className="tabular-time text-slate-500">
                       ({slotDuration.toFixed(1)}s)
                     </span>
-                    {seg.audioDuration && seg.audioDuration > slotDuration * 1.05 && (
-                      <span className="tabular-time text-[11px] text-amber-300">
-                        · auto-paced {seg.audioDuration.toFixed(1)}s → {slotDuration.toFixed(1)}s
+                    {seg.audioDuration && (
+                      <span className="tabular-time text-[11px] text-emerald-300">
+                        · TTS {seg.audioDuration.toFixed(1)}s
                       </span>
                     )}
                   </div>

@@ -244,6 +244,44 @@ export default function App() {
     return getDefaultVoiceForGender(seg.speakerGender);
   };
 
+  const alignSegmentsAfterTts = (segments: RecapSegment[]): RecapSegment[] => {
+    const sorted = [...segments].sort((a, b) => a.startTime - b.startTime);
+    const MAX_SCENE_DELAY = 6.0;
+    const MIN_SCENE_GAP = 0.2;
+
+    const aligned: RecapSegment[] = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const seg = { ...sorted[i] };
+      const prev = aligned[i - 1];
+
+      if (prev) {
+        const prevTtsFinish = prev.audioDuration
+          ? Number((prev.startTime + prev.audioDuration).toFixed(2))
+          : prev.endTime;
+
+        if (seg.startTime < prevTtsFinish + MIN_SCENE_GAP) {
+          const origDur = Math.max(0.8, seg.endTime - seg.startTime);
+          seg.startTime = Number((prevTtsFinish + MIN_SCENE_GAP).toFixed(2));
+          seg.endTime = Number((seg.startTime + origDur).toFixed(2));
+        } else if (seg.startTime - prevTtsFinish > MAX_SCENE_DELAY) {
+          const origDur = Math.max(0.8, seg.endTime - seg.startTime);
+          seg.startTime = Number((prevTtsFinish + MAX_SCENE_DELAY).toFixed(2));
+          seg.endTime = Number((seg.startTime + origDur).toFixed(2));
+        }
+      }
+
+      if (seg.audioDuration && seg.audioDuration > 0) {
+        seg.endTime = Number(
+          Math.max(seg.endTime, seg.startTime + seg.audioDuration).toFixed(2)
+        );
+      }
+
+      aligned.push(seg);
+    }
+
+    return aligned;
+  };
+
   const synthesizeSegmentById = async (segId: string, snapshot?: ProjectAnalysis) => {
     const current = snapshot || analysis;
     if (!current) return;
@@ -281,19 +319,20 @@ export default function App() {
 
       setAnalysis((prev) => {
         if (!prev) return prev;
+        const updatedSegments = prev.segments.map((s) =>
+          s.id === segId
+            ? {
+                ...s,
+                isSynthesizing: false,
+                audioBase64: data.audioBase64,
+                audioDuration: data.durationSeconds,
+                synthesisError: undefined,
+              }
+            : s
+        );
         return {
           ...prev,
-          segments: prev.segments.map((s) =>
-            s.id === segId
-              ? {
-                  ...s,
-                  isSynthesizing: false,
-                  audioBase64: data.audioBase64,
-                  audioDuration: data.durationSeconds,
-                  synthesisError: undefined,
-                }
-              : s
-          ),
+          segments: alignSegmentsAfterTts(updatedSegments),
         };
       });
     } catch (err) {

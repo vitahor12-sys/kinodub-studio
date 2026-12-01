@@ -78,49 +78,44 @@ export async function buildMasterVoiceoverWav(
   }
 
   const sampleRate = 24000;
-  const maxSegmentEnd = synthesized.reduce((max, seg) => {
-    const estEnd = seg.startTime + (seg.audioDuration ?? seg.endTime - seg.startTime);
-    return Math.max(max, estEnd, seg.endTime);
-  }, 0);
-  const totalSeconds = Math.max(videoDuration || 0, maxSegmentEnd, 1);
+  const MAX_SCENE_DELAY = 6.0;
+  const MIN_SCENE_GAP = 0.18;
+
+  // Compute exact sequential schedule: finish current TTS before inter-scene delay (<= 6s)
+  const decodedList: { seg: RecapSegment; buffer: AudioBuffer; startAt: number }[] = [];
+  const tempCtx = new OfflineAudioContext(1, sampleRate, sampleRate);
+  let prevFinish = 0;
+  let hasPrev = false;
+
+  for (const seg of synthesized) {
+    if (!seg.audioBase64) continue;
+    const decoded = await tempCtx.decodeAudioData(base64ToArrayBuffer(seg.audioBase64));
+    let startAt = Math.max(0, seg.startTime);
+    if (hasPrev) {
+      if (startAt < prevFinish + MIN_SCENE_GAP) {
+        startAt = prevFinish + MIN_SCENE_GAP;
+      } else if (startAt - prevFinish > MAX_SCENE_DELAY) {
+        startAt = prevFinish + MAX_SCENE_DELAY;
+      }
+    }
+    prevFinish = startAt + decoded.duration;
+    hasPrev = true;
+    decodedList.push({ seg, buffer: decoded, startAt });
+  }
+
+  const maxScheduledEnd = decodedList.reduce(
+    (max, item) => Math.max(max, item.startAt + item.buffer.duration),
+    0
+  );
+  const totalSeconds = Math.max(videoDuration || 0, maxScheduledEnd, 1);
 
   const offlineCtx = new OfflineAudioContext(1, Math.ceil(totalSeconds * sampleRate), sampleRate);
 
-  for (let i = 0; i < synthesized.length; i++) {
-    const seg = synthesized[i];
-    if (!seg.audioBase64) continue;
-    const decoded = await offlineCtx.decodeAudioData(base64ToArrayBuffer(seg.audioBase64));
+  for (const item of decodedList) {
     const source = offlineCtx.createBufferSource();
-    source.buffer = decoded;
-
-    const gainNode = offlineCtx.createGain();
-    const startAt = Math.max(0, seg.startTime);
-    const nextSeg = synthesized[i + 1];
-    const slotWindow = Math.max(0.4, seg.endTime - startAt);
-    const hardCeiling = nextSeg
-      ? Math.max(0.4, nextSeg.startTime - startAt - 0.04)
-      : Math.max(slotWindow, decoded.duration);
-    const targetWindow = Math.min(slotWindow, hardCeiling);
-    const playbackRate =
-      decoded.duration > targetWindow
-        ? Math.min(1.32, decoded.duration / Math.max(0.35, targetWindow))
-        : 1;
-
-    source.playbackRate.value = playbackRate;
-    const outputDuration = decoded.duration / playbackRate;
-    const clampedOutput = Math.min(outputDuration, hardCeiling);
-
-    if (outputDuration > hardCeiling && clampedOutput > 0.15) {
-      gainNode.gain.setValueAtTime(1, startAt + Math.max(0, clampedOutput - 0.12));
-      gainNode.gain.linearRampToValueAtTime(0, startAt + clampedOutput);
-    }
-
-    source.connect(gainNode);
-    gainNode.connect(offlineCtx.destination);
-    source.start(startAt);
-    if (outputDuration > hardCeiling) {
-      source.stop(startAt + clampedOutput);
-    }
+    source.buffer = item.buffer;
+    source.connect(offlineCtx.destination);
+    source.start(item.startAt);
   }
 
   const rendered = await offlineCtx.startRendering();
@@ -303,45 +298,34 @@ export async function exportDubbedVideoWebm(
       await tempVideo.play();
       const baseAudioTime = audioCtx.currentTime - tempVideo.currentTime;
 
+      const MAX_SCENE_DELAY = 6.0;
+      const MIN_SCENE_GAP = 0.18;
+      let prevFinish = 0;
+      let hasPrev = false;
+
       for (let i = 0; i < decodedBuffers.length; i++) {
         const { seg, buffer } = decodedBuffers[i];
-        const nextItem = decodedBuffers[i + 1];
         const src = audioCtx.createBufferSource();
         src.buffer = buffer;
 
         const gain = audioCtx.createGain();
         gain.gain.value = Math.max(0, Math.min(1.5, voiceoverVolume));
 
-        const startOffset = Math.max(0, seg.startTime);
-        const slotWindow = Math.max(0.4, seg.endTime - startOffset);
-        const hardCeiling = nextItem
-          ? Math.max(0.4, nextItem.seg.startTime - startOffset - 0.04)
-          : Math.max(slotWindow, buffer.duration);
-        const targetWindow = Math.min(slotWindow, hardCeiling);
-        const playbackRate =
-          buffer.duration > targetWindow
-            ? Math.min(1.32, buffer.duration / Math.max(0.35, targetWindow))
-            : 1;
-
-        src.playbackRate.value = playbackRate;
-        const outputDuration = buffer.duration / playbackRate;
-        const clampedOutput = Math.min(outputDuration, hardCeiling);
-        const startWhen = Math.max(audioCtx.currentTime, baseAudioTime + startOffset);
-
-        if (outputDuration > hardCeiling && clampedOutput > 0.15) {
-          gain.gain.setValueAtTime(
-            Math.max(0, Math.min(1.5, voiceoverVolume)),
-            startWhen + Math.max(0, clampedOutput - 0.12)
-          );
-          gain.gain.linearRampToValueAtTime(0, startWhen + clampedOutput);
+        let startOffset = Math.max(0, seg.startTime);
+        if (hasPrev) {
+          if (startOffset < prevFinish + MIN_SCENE_GAP) {
+            startOffset = prevFinish + MIN_SCENE_GAP;
+          } else if (startOffset - prevFinish > MAX_SCENE_DELAY) {
+            startOffset = prevFinish + MAX_SCENE_DELAY;
+          }
         }
+        prevFinish = startOffset + buffer.duration;
+        hasPrev = true;
 
+        const startWhen = Math.max(audioCtx.currentTime, baseAudioTime + startOffset);
         src.connect(gain);
         gain.connect(dest);
         src.start(startWhen);
-        if (outputDuration > hardCeiling) {
-          src.stop(startWhen + clampedOutput);
-        }
         scheduledSources.push(src);
       }
 
