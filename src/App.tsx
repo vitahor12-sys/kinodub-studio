@@ -9,6 +9,7 @@ import {
 } from './constants/voices';
 import {
   CharacterCast,
+  NarrationDepth,
   ProjectAnalysis,
   RecapSegment,
   RecapTone,
@@ -28,6 +29,7 @@ export default function App() {
   // Studio configuration
   const [targetLanguage, setTargetLanguage] = useState<string>('English');
   const [recapTone, setRecapTone] = useState<RecapTone>('movie-recap');
+  const [narrationDepth, setNarrationDepth] = useState<NarrationDepth>('detailed');
   const [narratorVoice, setNarratorVoice] = useState<string>(MALE_NARRATOR_VOICES[0].id);
 
   // Audio preview mix controls
@@ -39,6 +41,7 @@ export default function App() {
   const [analysis, setAnalysis] = useState<ProjectAnalysis | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
+  const [isEnriching, setIsEnriching] = useState<boolean>(false);
   const [analyzeStatus, setAnalyzeStatus] = useState<string>('');
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
 
@@ -80,13 +83,14 @@ export default function App() {
       formData.append('video', videoFile);
       formData.append('targetLanguage', targetLanguage);
       formData.append('recapTone', recapTone);
+      formData.append('narrationDepth', narrationDepth);
       if (videoDuration > 0) {
         formData.append('videoDuration', String(videoDuration));
       }
 
       const statusTimer = window.setTimeout(() => {
         setAnalyzeStatus(
-          'Analyzing frames, character actions, and foreign dialogue across the full timeline...'
+          'Analyzing every scene beat, visual expression, and dialogue to build a continuous story...'
         );
       }, 3500);
 
@@ -131,6 +135,7 @@ export default function App() {
           sourceLanguage: analysis.detectedSourceLanguage,
           targetLanguage,
           recapTone,
+          narrationDepth,
           segments: analysis.segments,
         }),
       });
@@ -176,6 +181,52 @@ export default function App() {
       setAnalyzeStatus('');
     } finally {
       setIsTranslating(false);
+    }
+  };
+
+  const handleEnrichScript = async () => {
+    if (!analysis) return;
+    setIsEnriching(true);
+    setAnalyzeError(null);
+    setAnalyzeStatus('Expanding scene descriptions and connecting story flow across timeline gaps...');
+
+    try {
+      const res = await fetch('/api/enrich-script', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: analysis.title,
+          synopsis: analysis.synopsis,
+          detectedSourceLanguage: analysis.detectedSourceLanguage,
+          targetLanguage,
+          recapTone,
+          narrationDepth,
+          videoDurationSeconds: videoDuration || analysis.videoDurationSeconds,
+          characters: analysis.characters,
+          segments: analysis.segments,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Story expansion failed.');
+      }
+
+      setAnalysis((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          title: data.title || prev.title,
+          synopsis: data.synopsis || prev.synopsis,
+          characters: Array.isArray(data.characters) ? data.characters : prev.characters,
+          segments: Array.isArray(data.segments) ? data.segments : prev.segments,
+        };
+      });
+      setAnalyzeStatus('');
+    } catch (err) {
+      setAnalyzeError(err instanceof Error ? err.message : 'Unable to expand script.');
+      setAnalyzeStatus('');
+    } finally {
+      setIsEnriching(false);
     }
   };
 
@@ -498,6 +549,7 @@ export default function App() {
                 videoDuration={videoDuration}
                 targetLanguage={targetLanguage}
                 recapTone={recapTone}
+                narrationDepth={narrationDepth}
                 segments={analysis?.segments || []}
                 activeSegmentId={activeSegmentId}
                 isAnalyzing={isAnalyzing}
@@ -511,9 +563,12 @@ export default function App() {
                 onVideoDurationLoaded={setVideoDuration}
                 onTargetLanguageChange={setTargetLanguage}
                 onRecapToneChange={setRecapTone}
+                onNarrationDepthChange={setNarrationDepth}
                 onAnalyze={handleAnalyzeVideo}
                 onRetranslate={handleRetranslate}
                 isTranslating={isTranslating}
+                onEnrichScript={handleEnrichScript}
+                isEnriching={isEnriching}
                 onOriginalVolumeChange={setOriginalVolume}
                 onVoiceoverVolumeChange={setVoiceoverVolume}
                 onToggleDubPreview={() => setDubPreviewEnabled((v) => !v)}

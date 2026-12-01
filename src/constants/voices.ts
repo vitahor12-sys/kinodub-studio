@@ -1,4 +1,4 @@
-import { RecapTone, VoiceOption } from '../types/studio';
+import { NarrationDepth, RecapTone, VoiceOption } from '../types/studio';
 
 export const MALE_NARRATOR_VOICES: VoiceOption[] = [
   {
@@ -87,6 +87,24 @@ export const RECAP_TONES: { id: RecapTone; label: string; summary: string }[] = 
     id: 'fast-cut',
     label: 'Fast-Paced Summary',
     summary: 'Punchy, brisk narration engineered for short-form social recaps.',
+  },
+];
+
+export const NARRATION_DEPTHS: { id: NarrationDepth; label: string; summary: string }[] = [
+  {
+    id: 'detailed',
+    label: 'Detailed Story Flow',
+    summary: 'Rich, continuous narration covering actions, emotions, and seamless scene transitions.',
+  },
+  {
+    id: 'continuous',
+    label: 'Continuous Play-by-Play',
+    summary: 'Dense beat-by-beat storytelling filling nearly the entire acted video with minimal pauses.',
+  },
+  {
+    id: 'balanced',
+    label: 'Balanced Recap',
+    summary: 'Moderate narration density leaving wider pauses for original background sound.',
   },
 ];
 

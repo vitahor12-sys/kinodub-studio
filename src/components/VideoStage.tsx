@@ -8,8 +8,8 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { RECAP_TONES, TARGET_LANGUAGES } from '../constants/voices';
-import { RecapSegment, RecapTone } from '../types/studio';
+import { NARRATION_DEPTHS, RECAP_TONES, TARGET_LANGUAGES } from '../constants/voices';
+import { NarrationDepth, RecapSegment, RecapTone } from '../types/studio';
 import { formatTimecode } from '../utils/audioMixer';
 
 interface VideoStageProps {
@@ -18,6 +18,7 @@ interface VideoStageProps {
   videoDuration: number;
   targetLanguage: string;
   recapTone: RecapTone;
+  narrationDepth: NarrationDepth;
   segments: RecapSegment[];
   activeSegmentId: string | null;
   isAnalyzing: boolean;
@@ -31,9 +32,12 @@ interface VideoStageProps {
   onVideoDurationLoaded: (duration: number) => void;
   onTargetLanguageChange: (lang: string) => void;
   onRecapToneChange: (tone: RecapTone) => void;
+  onNarrationDepthChange: (depth: NarrationDepth) => void;
   onAnalyze: () => void;
   onRetranslate: () => void;
   isTranslating: boolean;
+  onEnrichScript: () => void;
+  isEnriching: boolean;
   onOriginalVolumeChange: (vol: number) => void;
   onVoiceoverVolumeChange: (vol: number) => void;
   onToggleDubPreview: () => void;
@@ -47,6 +51,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   videoDuration,
   targetLanguage,
   recapTone,
+  narrationDepth,
   segments,
   activeSegmentId,
   isAnalyzing,
@@ -60,9 +65,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   onVideoDurationLoaded,
   onTargetLanguageChange,
   onRecapToneChange,
+  onNarrationDepthChange,
   onAnalyze,
   onRetranslate,
   isTranslating,
+  onEnrichScript,
+  isEnriching,
   onOriginalVolumeChange,
   onVoiceoverVolumeChange,
   onToggleDubPreview,
@@ -434,13 +442,13 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
       {/* Language, Tone & Processing Controls */}
       <div className="rounded-lg border border-slate-800 bg-[#111827] p-4">
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-slate-300">Target Translation Language</span>
+            <span className="text-xs font-medium text-slate-300">Target Language</span>
             <select
               value={targetLanguage}
               onChange={(e) => onTargetLanguageChange(e.target.value)}
-              disabled={isAnalyzing || isTranslating}
+              disabled={isAnalyzing || isTranslating || isEnriching}
               className="h-10 rounded-md border border-slate-700 bg-[#0B0F17] px-3 text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
             >
               {TARGET_LANGUAGES.map((lang) => (
@@ -452,11 +460,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
           </label>
 
           <label className="flex flex-col gap-1.5">
-            <span className="text-xs font-medium text-slate-300">Recap &amp; Dubbing Style</span>
+            <span className="text-xs font-medium text-slate-300">Recap Style</span>
             <select
               value={recapTone}
               onChange={(e) => onRecapToneChange(e.target.value as RecapTone)}
-              disabled={isAnalyzing || isTranslating}
+              disabled={isAnalyzing || isTranslating || isEnriching}
               className="h-10 rounded-md border border-slate-700 bg-[#0B0F17] px-3 text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
             >
               {RECAP_TONES.map((tone) => (
@@ -466,16 +474,33 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               ))}
             </select>
           </label>
+
+          <label className="flex flex-col gap-1.5">
+            <span className="text-xs font-medium text-slate-300">Narration Depth</span>
+            <select
+              value={narrationDepth}
+              onChange={(e) => onNarrationDepthChange(e.target.value as NarrationDepth)}
+              disabled={isAnalyzing || isTranslating || isEnriching}
+              className="h-10 rounded-md border border-slate-700 bg-[#0B0F17] px-3 text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
+            >
+              {NARRATION_DEPTHS.map((depth) => (
+                <option key={depth.id} value={depth.id}>
+                  {depth.label}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
 
         <p className="mt-2.5 text-xs text-slate-400">
-          {RECAP_TONES.find((t) => t.id === recapTone)?.summary}
+          {RECAP_TONES.find((t) => t.id === recapTone)?.summary}{' '}
+          {NARRATION_DEPTHS.find((d) => d.id === narrationDepth)?.summary}
         </p>
 
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={!videoUrl || isAnalyzing}
+            disabled={!videoUrl || isAnalyzing || isEnriching}
             onClick={onAnalyze}
             className="inline-flex h-10 items-center gap-2 rounded-md bg-blue-600 px-4 text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
           >
@@ -488,18 +513,30 @@ export const VideoStage: React.FC<VideoStageProps> = ({
           </button>
 
           {hasAnalysis && (
-            <button
-              type="button"
-              disabled={isAnalyzing || isTranslating}
-              onClick={onRetranslate}
-              className="inline-flex h-10 items-center gap-2 rounded-md border border-slate-700 bg-[#0B0F17] px-4 text-sm font-medium text-slate-200 transition-colors hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
-            >
-              {isTranslating ? 'Translating...' : `Adapt Script to ${targetLanguage}`}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={isAnalyzing || isTranslating || isEnriching}
+                onClick={onEnrichScript}
+                className="inline-flex h-10 items-center gap-2 rounded-md border border-blue-500/40 bg-blue-500/10 px-4 text-sm font-medium text-blue-200 transition-colors hover:border-blue-400 hover:bg-blue-500/20 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isEnriching ? 'animate-spin' : ''}`} />
+                {isEnriching ? 'Expanding Story...' : 'Expand & Connect Story'}
+              </button>
+
+              <button
+                type="button"
+                disabled={isAnalyzing || isTranslating || isEnriching}
+                onClick={onRetranslate}
+                className="inline-flex h-10 items-center gap-2 rounded-md border border-slate-700 bg-[#0B0F17] px-4 text-sm font-medium text-slate-200 transition-colors hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+              >
+                {isTranslating ? 'Translating...' : `Adapt to ${targetLanguage}`}
+              </button>
+            </>
           )}
         </div>
 
-        {(isAnalyzing || isTranslating) && analyzeStatus && (
+        {(isAnalyzing || isTranslating || isEnriching) && analyzeStatus && (
           <p className="mt-3 text-xs text-blue-300">{analyzeStatus}</p>
         )}
 

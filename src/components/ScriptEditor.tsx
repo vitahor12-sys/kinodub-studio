@@ -70,6 +70,14 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     filterType === 'all' ? segments : segments.filter((s) => s.segmentType === filterType);
 
   const synthesizedCount = segments.filter((s) => Boolean(s.audioBase64)).length;
+  const coveredSeconds = segments.reduce(
+    (sum, s) => sum + Math.max(0, s.endTime - s.startTime),
+    0
+  );
+  const coveragePct =
+    analysis.videoDurationSeconds > 0
+      ? Math.min(100, Math.round((coveredSeconds / analysis.videoDurationSeconds) * 100))
+      : null;
 
   const playSegmentAudio = (audioBase64: string) => {
     if (previewAudioRef.current) {
@@ -107,6 +115,14 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
               <span className="tabular-time">
                 {synthesizedCount}/{segments.length} voiced
               </span>
+              {coveragePct !== null && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-time text-blue-300">
+                    {coveragePct}% timeline covered
+                  </span>
+                </>
+              )}
             </div>
             {analysis.synopsis && (
               <p className="mt-2 text-xs leading-relaxed text-slate-400">{analysis.synopsis}</p>

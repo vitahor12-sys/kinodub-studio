@@ -4,6 +4,8 @@ export type SegmentType = 'narration' | 'dialogue';
 
 export type RecapTone = 'movie-recap' | 'documentary' | 'dramatic-dub' | 'fast-cut';
 
+export type NarrationDepth = 'balanced' | 'detailed' | 'continuous';
+
 export interface VoiceOption {
   id: string;
   name: string;
