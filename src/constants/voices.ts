@@ -88,23 +88,28 @@ export const RECAP_TONES: { id: RecapTone; label: string; summary: string }[] = 
     label: 'Fast-Paced Summary',
     summary: 'Punchy, brisk narration engineered for short-form social recaps.',
   },
+  {
+    id: 'dialogue-only',
+    label: 'Pure Dialogue Dub (No Narrator)',
+    summary: 'Translates and dubs ONLY spoken character/people dialogue with zero storytelling narration.',
+  },
 ];
 
 export const NARRATION_DEPTHS: { id: NarrationDepth; label: string; summary: string }[] = [
   {
     id: 'detailed',
     label: 'Detailed Story Flow',
-    summary: 'Rich, continuous narration covering actions, emotions, and seamless scene transitions.',
+    summary: 'Calm, clear narration with generous silent pauses (1.5s–4.5s) like Balanced Recap for effortless listening.',
   },
   {
     id: 'continuous',
     label: 'Continuous Play-by-Play',
-    summary: 'Dense beat-by-beat storytelling filling nearly the entire acted video with minimal pauses.',
+    summary: 'Steady scene-by-scene storytelling with calm pacing and generous silent pauses (1.5s–4.5s) between scenes.',
   },
   {
     id: 'balanced',
     label: 'Balanced Recap',
-    summary: 'Moderate narration density leaving wider pauses for original background sound.',
+    summary: 'Moderate narration density leaving wider pauses (1.5s–4.5s) for original background sound.',
   },
 ];
 

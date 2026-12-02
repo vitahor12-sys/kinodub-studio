@@ -3,6 +3,7 @@ import { Download, FileAudio, FileText, Film, X } from 'lucide-react';
 import { ProjectAnalysis } from '../types/studio';
 import {
   buildMasterVoiceoverWav,
+  exportDubbedVideoMp4,
   exportDubbedVideoWebm,
   exportScriptTxt,
   exportSubtitlesSrt,
@@ -91,7 +92,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
     setExportStatus('Production script (.txt) downloaded.');
   };
 
-  const handleExportWebm = async () => {
+  const handleExportMp4 = async () => {
     if (!videoUrl) {
       setExportError('Source video is missing.');
       return;
@@ -104,6 +105,48 @@ export const ExportView: React.FC<ExportViewProps> = ({
     setExportError(null);
     setVideoProgress(0);
     setExportStatus('Rendering dubbed video with mixed audio and subtitles...');
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      const mp4Blob = await exportDubbedVideoMp4(
+        videoUrl,
+        analysis.segments,
+        originalVolume,
+        voiceoverVolume,
+        (pct, stage) => {
+          setVideoProgress(pct);
+          if (stage === 'encode') {
+            setExportStatus('Encoding H.264 MP4 file for universal playback...');
+          }
+        },
+        controller.signal,
+        subtitleScale
+      );
+      triggerDownload(mp4Blob, `${safeSlug}-dubbed.mp4`);
+      setExportStatus('Dubbed video (.mp4) downloaded.');
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'MP4 export failed.');
+      setExportStatus(null);
+    } finally {
+      setVideoProgress(null);
+      abortRef.current = null;
+    }
+  };
+
+  const handleExportWebm = async () => {
+    if (!videoUrl) {
+      setExportError('Source video is missing.');
+      return;
+    }
+    if (voicedCount === 0) {
+      setExportError('Generate voiceover audio for your segments first.');
+      return;
+    }
+
+    setExportError(null);
+    setVideoProgress(0);
+    setExportStatus('Rendering dubbed video (.webm) with mixed audio and subtitles...');
     const controller = new AbortController();
     abortRef.current = controller;
 
@@ -152,24 +195,35 @@ export const ExportView: React.FC<ExportViewProps> = ({
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
               <Film className="h-4 w-4 text-blue-400" />
-              Dubbed Video (.webm)
+              Dubbed Video (.mp4 / .webm)
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-              Combines your source video, ducked original audio, synchronized male narrator &amp;
-              character voiceovers, and burned-in translated captions in your browser.
+              Combines your source video, ducked original audio, synchronized narrator &amp;
+              character voiceovers, and burned-in subtitles into standard H.264 MP4 or WebM.
             </p>
           </div>
-          <div className="mt-4 flex items-center gap-2">
+          <div className="mt-4 flex flex-wrap items-center gap-2">
             {videoProgress === null ? (
-              <button
-                type="button"
-                disabled={voicedCount === 0 || !videoUrl}
-                onClick={handleExportWebm}
-                className="inline-flex h-9 items-center gap-1.5 rounded-md bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-45 whitespace-nowrap shrink-0"
-              >
-                <Download className="h-3.5 w-3.5" />
-                Render &amp; Download Video
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={voicedCount === 0 || !videoUrl}
+                  onClick={handleExportMp4}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-md bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-45 whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export MP4
+                </button>
+                <button
+                  type="button"
+                  disabled={voicedCount === 0 || !videoUrl}
+                  onClick={handleExportWebm}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-md border border-slate-700 bg-[#111827] px-3.5 text-xs font-medium text-slate-200 transition-colors hover:border-slate-500 hover:text-white disabled:opacity-45 whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export WebM
+                </button>
+              </>
             ) : (
               <>
                 <div className="flex-1 rounded bg-slate-800 p-1">

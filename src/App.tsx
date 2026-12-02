@@ -456,18 +456,33 @@ export default function App() {
       const lastEnd = sorted.length > 0 ? sorted[sorted.length - 1].endTime : 0;
       const startTime = Number(lastEnd.toFixed(1));
       const endTime = Number((startTime + 3.5).toFixed(1));
-      const newSeg: RecapSegment = {
-        id: `seg-${Date.now()}`,
-        startTime,
-        endTime,
-        segmentType: 'narration',
-        speakerName: 'Narrator',
-        speakerGender: 'Male',
-        sceneVisual: 'Custom scene note',
-        originalDialogue: '',
-        translatedText: 'Meanwhile, the next moment changes everything.',
-        emotionStyle: 'Engaging cinematic male narrator',
-      };
+      const isDialogueOnly = recapTone === 'dialogue-only';
+      const firstChar = prev.characters[0];
+      const newSeg: RecapSegment = isDialogueOnly
+        ? {
+            id: `seg-${Date.now()}`,
+            startTime,
+            endTime,
+            segmentType: 'dialogue',
+            speakerName: firstChar?.name || 'Speaker 1',
+            speakerGender: firstChar?.gender || 'Male',
+            sceneVisual: 'Spoken dialogue line',
+            originalDialogue: '',
+            translatedText: 'New translated dialogue line.',
+            emotionStyle: 'Natural conversational delivery',
+          }
+        : {
+            id: `seg-${Date.now()}`,
+            startTime,
+            endTime,
+            segmentType: 'narration',
+            speakerName: 'Narrator',
+            speakerGender: 'Male',
+            sceneVisual: 'Custom scene note',
+            originalDialogue: '',
+            translatedText: 'Meanwhile, the next moment changes everything.',
+            emotionStyle: 'Engaging cinematic male narrator',
+          };
       return {
         ...prev,
         segments: [...prev.segments, newSeg],
@@ -621,7 +636,11 @@ export default function App() {
                 <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
                   <span className="font-medium text-white">Voice Cast</span>
                   <span aria-hidden="true" className="text-slate-600">·</span>
-                  <span>Narrator: {narratorVoice} (Male Only)</span>
+                  <span>
+                    {recapTone === 'dialogue-only'
+                      ? 'Pure Dialogue Dub (No Narrator)'
+                      : `Narrator: ${narratorVoice} (Male Only)`}
+                  </span>
                   <span aria-hidden="true" className="text-slate-600">·</span>
                   <span>
                     Characters:{' '}

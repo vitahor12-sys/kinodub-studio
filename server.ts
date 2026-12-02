@@ -1,11 +1,15 @@
 import 'dotenv/config';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import express from 'express';
 import multer from 'multer';
 import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
+
+const execFileAsync = promisify(execFile);
 
 const PORT = Number(process.env.PORT || 3000);
 const UPLOAD_DIR = path.join(os.tmpdir(), 'kinodub-uploads');
@@ -249,6 +253,25 @@ const upload = multer({
   },
 });
 
+const uploadExportVideo = multer({
+  storage,
+  limits: {
+    fileSize: 500 * 1024 * 1024, // 500MB for rendered WebM->MP4 conversion
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (
+      ALLOWED_VIDEO_MIMES.has(file.mimetype) ||
+      Boolean(EXTENSION_MIME_MAP[ext]) ||
+      file.mimetype === 'application/octet-stream'
+    ) {
+      cb(null, true);
+    } else {
+      cb(new Error('Unsupported export stream format for MP4 conversion.'));
+    }
+  },
+});
+
 function resolveMimeType(file: Express.Multer.File): string {
   if (ALLOWED_VIDEO_MIMES.has(file.mimetype)) {
     return file.mimetype;
@@ -259,6 +282,8 @@ function resolveMimeType(file: Express.Multer.File): string {
 
 function getToneDirective(tone: string): string {
   switch (tone) {
+    case 'dialogue-only':
+      return 'PURE DIALOGUE DUBBING ONLY — ZERO NARRATOR: Translate ONLY the actual words spoken by people/characters in the video audio. NEVER generate "narration" or "Narrator" segments, and NEVER narrate silent visual actions.';
     case 'dramatic-dub':
       return 'Prioritize dubbing spoken character dialogue accurately with expressive emotional delivery, while using vivid Male Narrator bridges before, between, and after scenes to explain silent acting, facial reactions, and visual transitions continuously.';
     case 'documentary':
@@ -276,36 +301,36 @@ function getDepthDirective(depth: string, durationSeconds: number): string {
   switch (depth) {
     case 'continuous': {
       const targetSegs = hasDur
-        ? `Aim for roughly ${Math.max(5, Math.round(durationSeconds / 4.5))} to ${Math.max(8, Math.round(durationSeconds / 3.0))} scenes spanning 0.0s to ${durationSeconds.toFixed(1)}s`
-        : 'Break visual beats into rich, continuous scenes';
+        ? `Aim for roughly ${Math.max(4, Math.round(durationSeconds / 7.5))} to ${Math.max(6, Math.round(durationSeconds / 5.5))} scenes spanning 0.0s to ${durationSeconds.toFixed(1)}s`
+        : 'Cover visual beats across the timeline with comfortable pauses';
       return [
-        'NARRATION DEPTH — CONTINUOUS PLAY-BY-PLAY:',
-        `- Cover 94%–98% of the entire video duration from 0.0s all the way to the very last second. ${targetSegs}.`,
-        '- SCENE-TO-SCENE DELAY LIMIT: Wait at most 0.2s–1.5s (NEVER more than 6.0 seconds) after one scene finishes speaking before starting the next scene. Never skip silent acting, walking, glances, or transitions.',
-        '- Describe micro-actions, facial expressions, body language, AND every important object/item/prop on screen (e.g., phones, letters, keys, weapons, vehicles, doors, furniture, lighting, clothing, background clues) and how characters interact with them.',
+        'NARRATION DEPTH — CONTINUOUS PLAY-BY-PLAY (CALM PACING & BREATHING PAUSES):',
+        `- Cover 68%–80% of the entire video duration from start through the final scene, leaving plenty of silent breathing room like Balanced Recap. ${targetSegs}.`,
+        '- SCENE-TO-SCENE DELAY: Leave comfortable silent pauses of 1.5s–4.5s (strictly <= 6.0 seconds max) after each scene finishes speaking before starting the next scene so viewers can absorb the picture and sound.',
+        '- CALM SPOKEN SPEED: Write clear, concise, easy-to-understand narration describing character actions, expressions, and key objects/props at an unhurried ~1.6–1.9 words/sec so TTS never sounds rushed.',
       ].join('\n');
     }
     case 'balanced': {
       const targetSegs = hasDur
-        ? `Aim for roughly ${Math.max(3, Math.round(durationSeconds / 7.5))} to ${Math.max(5, Math.round(durationSeconds / 5.5))} scenes spanning 0.0s to ${durationSeconds.toFixed(1)}s`
+        ? `Aim for roughly ${Math.max(3, Math.round(durationSeconds / 8.5))} to ${Math.max(5, Math.round(durationSeconds / 6.0))} scenes spanning 0.0s to ${durationSeconds.toFixed(1)}s`
         : 'Cover each major scene beat cleanly';
       return [
         'NARRATION DEPTH — BALANCED RECAP:',
-        `- Cover 75%–88% of the video timeline from start through the final scene. ${targetSegs}.`,
-        '- SCENE-TO-SCENE DELAY LIMIT: The silent delay between the end of one scene (after its TTS finishes) and the start of the next scene MUST NEVER exceed 6.0 seconds (typically 1.0s–4.5s).',
-        '- Describe key character actions and important objects/props while leaving controlled pauses (<= 6.0s) for background sound.',
+        `- Cover 65%–78% of the video timeline from start through the final scene. ${targetSegs}.`,
+        '- SCENE-TO-SCENE DELAY: Leave generous silent pauses of 1.5s–4.5s (strictly <= 6.0 seconds max) between the end of one scene and the start of the next.',
+        '- CALM SPOKEN SPEED: Describe key character actions and important objects/props clearly at a relaxed ~1.6–1.9 words/sec with plenty of room for background audio.',
       ].join('\n');
     }
     case 'detailed':
     default: {
       const targetSegs = hasDur
-        ? `Aim for roughly ${Math.max(4, Math.round(durationSeconds / 5.5))} to ${Math.max(7, Math.round(durationSeconds / 4.0))} scenes spanning 0.0s to ${durationSeconds.toFixed(1)}s`
-        : 'Break visual actions and dialogue into rich, connected scenes';
+        ? `Aim for roughly ${Math.max(4, Math.round(durationSeconds / 8.0))} to ${Math.max(6, Math.round(durationSeconds / 5.8))} scenes spanning 0.0s to ${durationSeconds.toFixed(1)}s`
+        : 'Break key visual actions and dialogue into clear, connected scenes with pauses';
       return [
-        'NARRATION DEPTH — DETAILED STORY FLOW:',
-        `- Cover 88%–96% of the entire video duration from 0.0s ALL THE WAY through the very final second so the narration matches the full length of the acted video. ${targetSegs}.`,
-        '- SCENE-TO-SCENE DELAY LIMIT: The delay from the end of one scene (after its TTS finishes) to the start of the next scene MUST NEVER exceed 6.0 seconds (ideally 0.3s–2.5s, strictly <= 6.0s max). Give each scene enough duration (endTime - startTime) so its spoken TTS finishes completely before the inter-scene delay begins.',
-        '- Never write bare 1-line labels like "He walks in." Instead, write vivid, flowing narration per scene describing WHO is acting, their facial expressions/gestures, WHAT objects/items/props and surroundings appear on screen, and HOW this moment connects seamlessly from the previous scene to the next.',
+        'NARRATION DEPTH — DETAILED STORY FLOW (WITH NATURAL PAUSES):',
+        `- Cover 68%–80% of the entire video duration from 0.0s through the final scene, leaving generous silent pauses just like Balanced Recap so narration never feels rushed. ${targetSegs}.`,
+        '- SCENE-TO-SCENE DELAY: Leave natural silent pauses of 1.5s–4.5s (strictly <= 6.0 seconds max) between the end of one scene (after its TTS finishes) and the start of the next scene.',
+        '- CALM, CLEAR STORYTELLING: Describe WHO is acting, key expressions, visible objects/props, and smooth cause-and-effect connections using concise, natural spoken sentences (~1.6–1.9 words/sec) so TTS speaks calmly at normal speed and is effortless to understand.',
       ].join('\n');
     }
   }
@@ -345,10 +370,11 @@ function normalizeCharactersAndSegments(
   rawChars: unknown[],
   rawSegments: unknown[],
   durationLimit: number,
-  existingCharacters?: NormalizedCharacter[]
+  existingCharacters?: NormalizedCharacter[],
+  dialogueOnly = false
 ): { characters: NormalizedCharacter[]; segments: NormalizedSegment[] } {
   const characterMap = new Map<string, NormalizedCharacter>();
-  let maleIdx = 1; // offset from Charon narrator
+  let maleIdx = dialogueOnly ? 0 : 1; // offset from Charon narrator when narration is active
   let femaleIdx = 0;
 
   if (Array.isArray(existingCharacters)) {
@@ -389,17 +415,31 @@ function normalizeCharactersAndSegments(
   }
 
   const maxDur = Number.isFinite(durationLimit) && durationLimit > 0 ? durationLimit : 0;
+  const minSegDuration = dialogueOnly ? 0.5 : 0.8;
 
   const mapped: NormalizedSegment[] = rawSegments
-    .map((raw, idx) => {
+    .map((raw, idx): NormalizedSegment | null => {
       const seg = raw as Record<string, unknown>;
       const isDialogue = String(seg?.segmentType).toLowerCase() === 'dialogue';
+      const rawSpeaker = String(seg?.speakerName || '').trim();
+      const origLine = String(seg?.originalDialogue || '').trim();
+
+      if (dialogueOnly) {
+        if (
+          !isDialogue ||
+          rawSpeaker.toLowerCase() === 'narrator' ||
+          origLine.toLowerCase().startsWith('[visual action')
+        ) {
+          return null;
+        }
+      }
+
       let rawStart = Math.max(0, Number(seg?.startTime ?? 0));
-      let rawEnd = Math.max(rawStart + 0.8, Number(seg?.endTime ?? rawStart + 3.5));
+      let rawEnd = Math.max(rawStart + minSegDuration, Number(seg?.endTime ?? rawStart + 3.0));
 
       if (maxDur > 0) {
-        rawStart = Math.min(rawStart, Math.max(0, maxDur - 0.8));
-        rawEnd = Math.min(maxDur, Math.max(rawStart + 0.8, rawEnd));
+        rawStart = Math.min(rawStart, Math.max(0, maxDur - minSegDuration));
+        rawEnd = Math.min(maxDur, Math.max(rawStart + minSegDuration, rawEnd));
       }
 
       const preservedId =
@@ -422,7 +462,7 @@ function normalizeCharactersAndSegments(
         };
       }
 
-      const charName = String(seg?.speakerName || 'Character').trim();
+      const charName = rawSpeaker || 'Speaker 1';
       const gender: 'Male' | 'Female' =
         String(seg?.speakerGender).toLowerCase() === 'female' ? 'Female' : 'Male';
 
@@ -450,12 +490,12 @@ function normalizeCharactersAndSegments(
         speakerName: mappedChar.name,
         speakerGender: mappedChar.gender,
         sceneVisual: String(seg?.sceneVisual || ''),
-        originalDialogue: String(seg?.originalDialogue || ''),
+        originalDialogue: origLine,
         translatedText: String(seg?.translatedText || '').trim(),
         emotionStyle: String(seg?.emotionStyle || 'Expressive natural character delivery'),
       };
     })
-    .filter((s) => s.translatedText.length > 0)
+    .filter((s): s is NormalizedSegment => Boolean(s && s.translatedText.length > 0))
     .sort((a, b) => a.startTime - b.startTime);
 
   // Resolve any accidental overlaps cleanly while keeping segments anchored to video picture timestamps
@@ -579,29 +619,45 @@ async function startServer() {
             throw new Error('Gemini could not process this video file format.');
           }
 
+          const isDialogueOnly = recapTone === 'dialogue-only';
           const durationNote =
             Number.isFinite(durationHint) && durationHint > 0
               ? `The video total duration is ${durationHint.toFixed(1)} seconds (0.0s to ${durationHint.toFixed(1)}s).`
               : 'Analyze the video continuously from 0.0 seconds through the very final second.';
 
-          const prompt = [
-            `Analyze this video exhaustively frame-by-frame and audio-by-audio from 0.0s ALL THE WAY until the very final second.`,
-            durationNote,
-            `Target narration & dialogue language: ${targetLanguage}.`,
-            `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
-            '',
-            getDepthDirective(narrationDepth, durationHint),
-            '',
-            'Rules for a continuous, synchronized, object-and-action-rich timeline script:',
-            '1. Full Start-to-Finish Coverage & 6s Max Scene-to-Scene Delay: Cover the ENTIRE video from near 0.0s ALL THE WAY to the final second (' + (durationHint > 0 ? `${durationHint.toFixed(1)}s` : 'end of video') + ') with strictly non-overlapping startTime and endTime. Give every scene enough duration for its TTS narration/dialogue to finish completely BEFORE the pause to the next scene, and keep the silent delay from one scene endTime to the next scene startTime at MOST 6.0 seconds (ideally 0.3s–2.5s, strictly <= 6.0s).',
-            '2. Character Actions & Objects/Items on Screen: In EVERY narration segment, vividly describe BOTH what the characters are doing (movement, posture, gaze, facial expression, reaction) AND the concrete objects/items/props/environment visible on screen (e.g., bags, phones, documents, weapons, tools, vehicles, tables, doors, clothing, lighting, background details) and how characters interact with them.',
-            '3. Narrator Role ("narration"): Use segmentType "narration" for storytelling, action/object description, emotional tension, setting shifts, and transitions before/after dialogue. For ALL "narration" segments, speakerName MUST be "Narrator" and speakerGender MUST be "Male".',
-            '4. Seamless Story Continuity: Write the narration as one continuous, engaging story—NOT disconnected bullet captions. Connect every segment smoothly to the previous and next moment using natural cause-and-effect, temporal flow, and suspenseful storytelling connectors in ' + targetLanguage + '.',
-            '5. Character Dialogue ("dialogue"): Use segmentType "dialogue" when characters speak key on-screen lines. Identify a consistent character name and accurate speakerGender ("Male" or "Female"). Immediately follow silent reactions or post-dialogue consequences with a "narration" beat.',
-            '6. Strict Audio-Visual Synchronization & Pacing: Anchor every startTime and endTime to the exact second that visual beat or spoken line happens on screen. Calibrate translatedText word count strictly to (endTime - startTime) at a natural spoken pace (~2.2–2.6 words/sec in English, or equivalent natural spoken length in ' + targetLanguage + ') so the voiceover never falls behind or drifts out of sync with the video frames.',
-            '7. Rich Visual & Source Context: In sceneVisual, list the characters, actions, objects/props, and setting in detail. In originalDialogue, transcribe or summarize the spoken foreign-language audio (or "[Visual Action — silent beat]" if silent).',
-            '8. Expressive Direction: Provide a specific emotionStyle (e.g., "Suspenseful, steady cinematic narrator", "Urgent whisper", "Shocked confrontation") to guide Text-to-Speech delivery.',
-          ].join('\n');
+          const prompt = isDialogueOnly
+            ? [
+                `Transcribe and translate ONLY the actual words spoken by people/characters in this video from 0.0s until the very end.`,
+                durationNote,
+                `Target dubbing language: ${targetLanguage}.`,
+                `Directive: ${getToneDirective(recapTone)}`,
+                '',
+                'Strict Pure-Dialogue Dubbing Rules:',
+                '1. ZERO NARRATION / NO STORYTELLING: Do NOT generate ANY "narration" or "Narrator" segments. Do NOT narrate silent visual actions, movements, objects, or scenery. Leave silent scenes completely empty (no segment).',
+                '2. Spoken Speech Only: Create a segment ONLY when a person/character in the video speaks audible dialogue or voice lines.',
+                '3. Character Identification: Every segment MUST have segmentType "dialogue", a consistent speakerName (e.g. "Man 1", "Woman 1", or character name), and accurate speakerGender ("Male" or "Female").',
+                `4. Exact Audio-Visual Speech Sync: Anchor startTime and endTime to the exact second the speaker starts and stops talking. Translate what they actually say naturally into ${targetLanguage} inside translatedText, calibrated to fit (endTime - startTime) cleanly when spoken aloud.`,
+                '5. Context Fields: In originalDialogue, put the exact transcribed speech heard in the video. In sceneVisual, briefly note who is speaking.',
+                '6. Expressive Direction: Provide a specific emotionStyle matching the speaker’s real vocal tone (e.g., "Natural conversational", "Urgent shout", "Soft emotional plea").',
+              ].join('\n')
+            : [
+                `Analyze this video exhaustively frame-by-frame and audio-by-audio from 0.0s ALL THE WAY until the very final second.`,
+                durationNote,
+                `Target narration & dialogue language: ${targetLanguage}.`,
+                `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
+                '',
+                getDepthDirective(narrationDepth, durationHint),
+                '',
+                'Rules for a clear, well-paced, synchronized timeline script:',
+                '1. Full Start-to-Finish Coverage & Comfortable Pauses: Cover the video from start through the final scene (' + (durationHint > 0 ? `${durationHint.toFixed(1)}s` : 'end of video') + ') with non-overlapping startTime and endTime. Give every scene enough duration for its TTS to finish cleanly BEFORE the pause to the next scene, and leave comfortable silent pauses of 1.5s–4.5s between scenes (strictly <= 6.0s max).',
+                '2. Character Actions & Objects/Items on Screen: In narration segments, clearly describe BOTH what the characters are doing (movement, gaze, facial expression, reaction) AND key objects/items/props visible on screen (e.g., bags, phones, documents, weapons, vehicles, doors, lighting) without overcrowding the spoken sentence.',
+                '3. Narrator Role ("narration"): Use segmentType "narration" for storytelling, action/object description, and smooth transitions before/after dialogue. For ALL "narration" segments, speakerName MUST be "Narrator" and speakerGender MUST be "Male".',
+                '4. Seamless Story Continuity: Write the narration as a smooth, engaging story—NOT robotic bullet labels. Connect beats naturally in ' + targetLanguage + '.',
+                '5. Character Dialogue ("dialogue"): Use segmentType "dialogue" when characters speak key on-screen lines with consistent speakerName and accurate speakerGender ("Male" or "Female").',
+                '6. Unhurried Spoken Pacing & A/V Sync: Anchor startTime and endTime to the visual beat. Keep translatedText concise (~1.6–1.9 words/sec in English, or equivalent relaxed spoken length in ' + targetLanguage + ') with ~20% timing margin inside (endTime - startTime) so the voiceover speaks calmly, clearly, and stays easy to understand without speeding up.',
+                '7. Rich Visual & Source Context: In sceneVisual, list the characters, actions, objects/props, and setting in detail. In originalDialogue, transcribe or summarize the spoken foreign-language audio (or "[Visual Action — silent beat]" if silent).',
+                '8. Expressive Direction: Provide a specific emotionStyle (e.g., "Suspenseful, steady cinematic narrator", "Urgent whisper", "Shocked confrontation") to guide Text-to-Speech delivery.',
+              ].join('\n');
 
           const response = await withModelFallback(
             ANALYSIS_MODELS,
@@ -613,8 +669,9 @@ async function startServer() {
                   { text: prompt },
                 ],
                 config: {
-                  systemInstruction:
-                    'You are an expert film recap storyteller, multimodal video analyst, and dubbing director. Your top priority is rich, descriptive, uninterrupted storytelling continuity that matches the full runtime of the acted video without leaving sparse gaps. Output strictly valid JSON matching the requested schema.',
+                  systemInstruction: isDialogueOnly
+                    ? 'You are an expert audiovisual speech translator and multi-speaker dubbing director. Output ONLY spoken dialogue segments (segmentType: "dialogue") translating real human/character speech. NEVER output narrator lines or silent visual descriptions. Output strictly valid JSON matching the requested schema.'
+                    : 'You are an expert film recap storyteller, multimodal video analyst, and dubbing director. Your top priority is rich, descriptive, uninterrupted storytelling continuity that matches the full runtime of the acted video without leaving sparse gaps. Output strictly valid JSON matching the requested schema.',
                   responseMimeType: 'application/json',
                   responseSchema: {
                     type: Type.OBJECT,
@@ -727,139 +784,237 @@ async function startServer() {
           let normalized = normalizeCharactersAndSegments(
             rawChars,
             collectedSegments,
-            effectiveDuration
+            effectiveDuration,
+            undefined,
+            isDialogueOnly
           );
 
-          // Check for un-narrated gaps > 6.0s (start, between scenes, or before end of video) and fill them
-          const findLargeGaps = (segs: NormalizedSegment[], totalDur: number) => {
-            const gaps: { from: number; to: number }[] = [];
-            if (segs.length === 0) {
-              if (totalDur > 0) gaps.push({ from: 0, to: totalDur });
-              return gaps;
-            }
-            if (segs[0].startTime > 6.0) {
-              gaps.push({ from: 0, to: segs[0].startTime });
-            }
-            for (let i = 1; i < segs.length; i++) {
-              const gap = segs[i].startTime - segs[i - 1].endTime;
-              if (gap > 6.0) {
-                gaps.push({ from: segs[i - 1].endTime, to: segs[i].startTime });
+          if (isDialogueOnly) {
+            // Only verify once if spoken dialogue continues near the tail without adding narration
+            const lastEnd =
+              normalized.segments.length > 0
+                ? normalized.segments[normalized.segments.length - 1].endTime
+                : 0;
+            if (effectiveDuration > 0 && effectiveDuration - lastEnd > 10.0) {
+              const tailPrompt = [
+                `Check the video audio strictly from ${lastEnd.toFixed(2)}s to ${effectiveDuration.toFixed(2)}s for any remaining spoken human/character dialogue that has not been transcribed yet.`,
+                `Target dubbing language: ${targetLanguage}.`,
+                'Rules:',
+                '1. Output ONLY segmentType "dialogue" for actual spoken words.',
+                '2. NEVER generate narration or silent visual descriptions. If nobody speaks in this window, return an empty segments array [].',
+              ].join('\n');
+
+              const tailResponse = await withModelFallback(
+                ANALYSIS_MODELS,
+                (model) =>
+                  ai.models.generateContent({
+                    model,
+                    contents: [
+                      createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
+                      { text: tailPrompt },
+                    ],
+                    config: {
+                      systemInstruction:
+                        'You are an audiovisual speech translator. Output ONLY spoken dialogue segments after the given timestamp, or [] if silent. Output strictly valid JSON.',
+                      responseMimeType: 'application/json',
+                      responseSchema: {
+                        type: Type.OBJECT,
+                        properties: {
+                          characters: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                name: { type: Type.STRING },
+                                gender: { type: Type.STRING },
+                                description: { type: Type.STRING },
+                              },
+                              required: ['name', 'gender', 'description'],
+                            },
+                          },
+                          segments: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                startTime: { type: Type.NUMBER },
+                                endTime: { type: Type.NUMBER },
+                                segmentType: { type: Type.STRING },
+                                speakerName: { type: Type.STRING },
+                                speakerGender: { type: Type.STRING },
+                                sceneVisual: { type: Type.STRING },
+                                originalDialogue: { type: Type.STRING },
+                                translatedText: { type: Type.STRING },
+                                emotionStyle: { type: Type.STRING },
+                              },
+                              required: [
+                                'startTime',
+                                'endTime',
+                                'segmentType',
+                                'speakerName',
+                                'speakerGender',
+                                'sceneVisual',
+                                'originalDialogue',
+                                'translatedText',
+                                'emotionStyle',
+                              ],
+                            },
+                          },
+                        },
+                        required: ['segments'],
+                      },
+                    },
+                  }),
+                hasNextKey
+              );
+
+              const tailParsed = JSON.parse((tailResponse.text ?? '{}').trim());
+              const tailChars = Array.isArray(tailParsed.characters) ? tailParsed.characters : [];
+              const tailSegs = Array.isArray(tailParsed.segments) ? tailParsed.segments : [];
+              if (tailSegs.length > 0) {
+                rawChars.push(...tailChars);
+                collectedSegments.push(...tailSegs);
+                normalized = normalizeCharactersAndSegments(
+                  rawChars,
+                  collectedSegments,
+                  effectiveDuration,
+                  undefined,
+                  true
+                );
               }
             }
-            const lastEnd = segs[segs.length - 1].endTime;
-            if (totalDur > 0 && totalDur - lastEnd > 6.0) {
-              gaps.push({ from: lastEnd, to: totalDur });
-            } else if (totalDur > 0 && totalDur - lastEnd > 2.5) {
-              gaps.push({ from: lastEnd, to: totalDur });
-            }
-            return gaps;
-          };
+          } else {
+            // Check for un-narrated gaps > 6.0s (start, between scenes, or before end of video) and fill them
+            const findLargeGaps = (segs: NormalizedSegment[], totalDur: number) => {
+              const gaps: { from: number; to: number }[] = [];
+              if (segs.length === 0) {
+                if (totalDur > 0) gaps.push({ from: 0, to: totalDur });
+                return gaps;
+              }
+              if (segs[0].startTime > 6.0) {
+                gaps.push({ from: 0, to: segs[0].startTime });
+              }
+              for (let i = 1; i < segs.length; i++) {
+                const gap = segs[i].startTime - segs[i - 1].endTime;
+                if (gap > 6.0) {
+                  gaps.push({ from: segs[i - 1].endTime, to: segs[i].startTime });
+                }
+              }
+              const lastEnd = segs[segs.length - 1].endTime;
+              if (totalDur > 0 && totalDur - lastEnd > 5.5) {
+                gaps.push({ from: lastEnd, to: totalDur });
+              }
+              return gaps;
+            };
 
-          for (let pass = 0; pass < 2 && effectiveDuration > 0; pass++) {
-            const gaps = findLargeGaps(normalized.segments, effectiveDuration);
-            if (gaps.length === 0) {
-              break;
-            }
+            for (let pass = 0; pass < 2 && effectiveDuration > 0; pass++) {
+              const gaps = findLargeGaps(normalized.segments, effectiveDuration);
+              if (gaps.length === 0) {
+                break;
+              }
 
-            const gapSummary = gaps
-              .map((g) => `${g.from.toFixed(2)}s to ${g.to.toFixed(2)}s`)
-              .join(', ');
-            const lastSeg = normalized.segments[normalized.segments.length - 1];
+              const gapSummary = gaps
+                .map((g) => `${g.from.toFixed(2)}s to ${g.to.toFixed(2)}s`)
+                .join(', ');
+              const lastSeg = normalized.segments[normalized.segments.length - 1];
 
-            const continuationPrompt = [
-              `The timeline currently has un-narrated gaps exceeding the 6-second scene-to-scene delay limit or stopped before the end (${effectiveDuration.toFixed(2)}s).`,
-              `Analyze and narrate specifically these missing time windows: ${gapSummary}.`,
-              `Target narration & dialogue language: ${targetLanguage}.`,
-              `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
-              lastSeg
-                ? `Keep the storytelling style and continuity consistent with existing beats (e.g. "${lastSeg.translatedText}").`
-                : '',
-              'Rules:',
-              '1. Generate chronological, non-overlapping scenes strictly inside the missing windows above so that NO gap/delay from one scene endTime to the next scene startTime exceeds 6.0 seconds, and the final scene reaches the end of the video.',
-              '2. Give each scene enough duration so its TTS finishes completely before any inter-scene delay.',
-              '3. Describe BOTH character actions (movements, expressions, interactions) AND all visible objects/props/items/setting details.',
-              '4. Keep segmentType "narration" strictly speakerName "Narrator" (Male) and use "dialogue" for spoken character lines.',
-              `5. Match translatedText spoken length to each (endTime - startTime) window in natural ${targetLanguage} so audio stays synchronized with the visuals.`,
-            ]
-              .filter(Boolean)
-              .join('\n');
+              const continuationPrompt = [
+                `The timeline currently has un-narrated gaps exceeding the 6-second scene-to-scene delay limit or stopped before the end (${effectiveDuration.toFixed(2)}s).`,
+                `Analyze and narrate specifically these missing time windows: ${gapSummary}.`,
+                `Target narration & dialogue language: ${targetLanguage}.`,
+                `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
+                lastSeg
+                  ? `Keep the storytelling style and continuity consistent with existing beats (e.g. "${lastSeg.translatedText}").`
+                  : '',
+                'Rules:',
+                '1. Generate chronological, non-overlapping scenes inside the missing windows above so that NO gap/delay exceeds 6.0 seconds, while keeping comfortable 1.5s–4.5s silent pauses between scenes.',
+                '2. Give each scene enough duration so its TTS finishes calmly and completely before any inter-scene delay.',
+                '3. Describe key character actions and visible objects/props/setting details clearly and concisely.',
+                '4. Keep segmentType "narration" strictly speakerName "Narrator" (Male) and use "dialogue" for spoken character lines.',
+                `5. Keep translatedText concise (~1.6–1.9 words/sec or equivalent relaxed spoken length in ${targetLanguage}) so the narrator speaks slowly, clearly, and stays easy to understand.`,
+              ]
+                .filter(Boolean)
+                .join('\n');
 
-            const contResponse = await withModelFallback(
-              ANALYSIS_MODELS,
-              (model) =>
-                ai.models.generateContent({
-                  model,
-                  contents: [
-                    createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
-                    { text: continuationPrompt },
-                  ],
-                  config: {
-                    systemInstruction:
-                      'You are an expert film recap storyteller and multimodal video analyst. Continue the synchronized timeline from the given timestamp until the exact final second of the video. Output strictly valid JSON matching the schema.',
-                    responseMimeType: 'application/json',
-                    responseSchema: {
-                      type: Type.OBJECT,
-                      properties: {
-                        characters: {
-                          type: Type.ARRAY,
-                          items: {
-                            type: Type.OBJECT,
-                            properties: {
-                              name: { type: Type.STRING },
-                              gender: { type: Type.STRING },
-                              description: { type: Type.STRING },
+              const contResponse = await withModelFallback(
+                ANALYSIS_MODELS,
+                (model) =>
+                  ai.models.generateContent({
+                    model,
+                    contents: [
+                      createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
+                      { text: continuationPrompt },
+                    ],
+                    config: {
+                      systemInstruction:
+                        'You are an expert film recap storyteller and multimodal video analyst. Continue the synchronized timeline from the given timestamp until the exact final second of the video. Output strictly valid JSON matching the schema.',
+                      responseMimeType: 'application/json',
+                      responseSchema: {
+                        type: Type.OBJECT,
+                        properties: {
+                          characters: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                name: { type: Type.STRING },
+                                gender: { type: Type.STRING },
+                                description: { type: Type.STRING },
+                              },
+                              required: ['name', 'gender', 'description'],
                             },
-                            required: ['name', 'gender', 'description'],
+                          },
+                          segments: {
+                            type: Type.ARRAY,
+                            items: {
+                              type: Type.OBJECT,
+                              properties: {
+                                startTime: { type: Type.NUMBER },
+                                endTime: { type: Type.NUMBER },
+                                segmentType: { type: Type.STRING },
+                                speakerName: { type: Type.STRING },
+                                speakerGender: { type: Type.STRING },
+                                sceneVisual: { type: Type.STRING },
+                                originalDialogue: { type: Type.STRING },
+                                translatedText: { type: Type.STRING },
+                                emotionStyle: { type: Type.STRING },
+                              },
+                              required: [
+                                'startTime',
+                                'endTime',
+                                'segmentType',
+                                'speakerName',
+                                'speakerGender',
+                                'sceneVisual',
+                                'originalDialogue',
+                                'translatedText',
+                                'emotionStyle',
+                              ],
+                            },
                           },
                         },
-                        segments: {
-                          type: Type.ARRAY,
-                          items: {
-                            type: Type.OBJECT,
-                            properties: {
-                              startTime: { type: Type.NUMBER },
-                              endTime: { type: Type.NUMBER },
-                              segmentType: { type: Type.STRING },
-                              speakerName: { type: Type.STRING },
-                              speakerGender: { type: Type.STRING },
-                              sceneVisual: { type: Type.STRING },
-                              originalDialogue: { type: Type.STRING },
-                              translatedText: { type: Type.STRING },
-                              emotionStyle: { type: Type.STRING },
-                            },
-                            required: [
-                              'startTime',
-                              'endTime',
-                              'segmentType',
-                              'speakerName',
-                              'speakerGender',
-                              'sceneVisual',
-                              'originalDialogue',
-                              'translatedText',
-                              'emotionStyle',
-                            ],
-                          },
-                        },
+                        required: ['segments'],
                       },
-                      required: ['segments'],
                     },
-                  },
-                }),
-              hasNextKey
-            );
+                  }),
+                hasNextKey
+              );
 
-            const contParsed = JSON.parse((contResponse.text ?? '{}').trim());
-            const contChars = Array.isArray(contParsed.characters) ? contParsed.characters : [];
-            const contSegs = Array.isArray(contParsed.segments) ? contParsed.segments : [];
-            if (contSegs.length === 0) break;
+              const contParsed = JSON.parse((contResponse.text ?? '{}').trim());
+              const contChars = Array.isArray(contParsed.characters) ? contParsed.characters : [];
+              const contSegs = Array.isArray(contParsed.segments) ? contParsed.segments : [];
+              if (contSegs.length === 0) break;
 
-            rawChars.push(...contChars);
-            collectedSegments.push(...contSegs);
-            normalized = normalizeCharactersAndSegments(
-              rawChars,
-              collectedSegments,
-              effectiveDuration
-            );
+              rawChars.push(...contChars);
+              collectedSegments.push(...contSegs);
+              normalized = normalizeCharactersAndSegments(
+                rawChars,
+                collectedSegments,
+                effectiveDuration,
+                undefined,
+                false
+              );
+            }
           }
 
           return {
@@ -921,18 +1076,23 @@ async function startServer() {
         currentText: String(s.translatedText),
       }));
 
+      const isDialogueOnlyTranslate = String(recapTone || '') === 'dialogue-only';
       const prompt = [
-        `Adapt and translate this synchronized video recap script into natural, vivid, storytelling ${targetLanguage.trim()}.`,
+        `Adapt and translate this synchronized video script into natural ${targetLanguage.trim()}.`,
         `Source language context: ${String(sourceLanguage || 'Foreign Language')}.`,
         `Tone directive: ${getToneDirective(String(recapTone || 'movie-recap'))}`,
-        `Depth directive: ${getDepthDirective(String(narrationDepth || 'detailed'), 0)}`,
+        ...(isDialogueOnlyTranslate
+          ? []
+          : [`Depth directive: ${getDepthDirective(String(narrationDepth || 'detailed'), 0)}`]),
         `Current title: ${String(title || '')}`,
         `Current synopsis: ${String(synopsis || '')}`,
         '',
         'Rules:',
         '1. Preserve every segment id exactly.',
-        '2. Do NOT over-condense or strip out visual/emotional detail. Expand sparse lines using the sceneVisual context and connect each narration segment smoothly to the previous and next beat so the story flows continuously.',
-        '3. Ensure each translatedText fits naturally inside its (endTime - startTime) window when spoken aloud.',
+        isDialogueOnlyTranslate
+          ? '2. Translate ONLY the spoken dialogue naturally with authentic emotion and conversational flow. Do NOT add storytelling narration or visual commentary.'
+          : '2. Keep narration clear, natural, and connected from beat to beat without making lines overly wordy.',
+        '3. Keep each translatedText concise (~1.6–1.9 words/sec or equivalent calm spoken length) so it finishes comfortably inside its (endTime - startTime) window without sounding rushed.',
         `Segments JSON:\n${JSON.stringify(compactInput)}`,
       ].join('\n');
 
@@ -1028,25 +1188,43 @@ async function startServer() {
           emotionStyle: String(s.emotionStyle || ''),
         }));
 
-      const prompt = [
-        `Expand and seamlessly connect this movie-recap script in ${lang} ALL THE WAY to the end of the video so the narration matches the visuals and continuous flow of the acted video.`,
-        durationLimit > 0 ? `Total video duration: ${durationLimit.toFixed(1)} seconds (must reach near ${durationLimit.toFixed(1)}s).` : '',
-        `Source language: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
-        `Tone directive: ${getToneDirective(tone)}`,
-        getDepthDirective(depth === 'balanced' ? 'detailed' : depth, durationLimit),
-        `Title: ${String(title || '')}`,
-        `Synopsis: ${String(synopsis || '')}`,
-        '',
-        'Your task:',
-        '1. Enrich thin narration lines with vivid descriptions of BOTH character actions/expressions AND visible objects/items/props/settings (derived from sceneVisual and story context), with cause-and-effect storytelling links from beat to beat.',
-        `2. Fill un-narrated gaps (>= 1.2s) between segments AND extend all the way to the end (${durationLimit > 0 ? `${durationLimit.toFixed(1)}s` : 'final second'}) by extending adjacent narration windows or inserting bridging "narration" segments (speakerName: "Narrator", speakerGender: "Male").`,
-        '3. Keep all existing "dialogue" segments accurate to their speakerName, speakerGender, and exact timestamp.',
-        `4. Give each scene enough duration (endTime - startTime) for its TTS in ${lang} to finish completely before the scene-to-scene delay begins.`,
-        '5. Ensure segments are strictly chronological, non-overlapping, within [0, videoDuration], and the delay from the end of one scene to the start of the next scene NEVER exceeds 6.0 seconds.',
-        `Existing Script JSON:\n${JSON.stringify(compactInput)}`,
-      ]
-        .filter(Boolean)
-        .join('\n');
+      const isDialogueOnlyEnrich = tone === 'dialogue-only';
+      const prompt = isDialogueOnlyEnrich
+        ? [
+            `Refine and polish the spoken character dialogue translations in ${lang} so they sound natural, emotional, and lip-sync timed WITHOUT adding any narration.`,
+            durationLimit > 0 ? `Total video duration: ${durationLimit.toFixed(1)} seconds.` : '',
+            `Source language: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
+            `Tone directive: ${getToneDirective(tone)}`,
+            `Title: ${String(title || '')}`,
+            `Synopsis: ${String(synopsis || '')}`,
+            '',
+            'Your task:',
+            '1. Keep strictly ONLY "dialogue" segments with their accurate speakerName, speakerGender, and timestamps.',
+            '2. Improve translatedText so every spoken line sounds natural in ' + lang + ' and fits comfortably within (endTime - startTime).',
+            '3. NEVER add "narration" or "Narrator" segments or describe silent visual actions.',
+            `Existing Script JSON:\n${JSON.stringify(compactInput)}`,
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : [
+            `Refine and connect this movie-recap script in ${lang} through the final scene while maintaining calm spoken pacing and comfortable silent pauses (1.5s–4.5s) like Balanced Recap.`,
+            durationLimit > 0 ? `Total video duration: ${durationLimit.toFixed(1)} seconds.` : '',
+            `Source language: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
+            `Tone directive: ${getToneDirective(tone)}`,
+            getDepthDirective(depth, durationLimit),
+            `Title: ${String(title || '')}`,
+            `Synopsis: ${String(synopsis || '')}`,
+            '',
+            'Your task:',
+            '1. Polish narration lines so they clearly describe character actions/expressions and key visible objects/props with smooth story connections, while keeping wording concise enough to speak calmly and clearly (~1.6–1.9 words/sec).',
+            `2. Fill ONLY overly large dead gaps (>= 4.8s) or an un-narrated tail (> 5.5s before ${durationLimit > 0 ? `${durationLimit.toFixed(1)}s` : 'end'})—do NOT remove normal 1.5s–4.5s silent breathing pauses between scenes.`,
+            '3. Keep all existing "dialogue" segments accurate to their speakerName, speakerGender, and exact timestamp.',
+            `4. Give each scene enough duration (endTime - startTime) for its TTS in ${lang} to finish calmly before the inter-scene pause begins.`,
+            '5. Ensure segments are chronological, non-overlapping, within [0, videoDuration], and scene-to-scene silent pauses stay between 1.5s–4.5s (strictly <= 6.0s).',
+            `Existing Script JSON:\n${JSON.stringify(compactInput)}`,
+          ]
+            .filter(Boolean)
+            .join('\n');
 
       const parsed = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
         const response = await withModelFallback(
@@ -1109,7 +1287,8 @@ async function startServer() {
         [],
         rawSegments,
         durationLimit,
-        Array.isArray(characters) ? characters : undefined
+        Array.isArray(characters) ? characters : undefined,
+        isDialogueOnlyEnrich
       );
 
       res.json({
@@ -1210,6 +1389,68 @@ async function startServer() {
     } catch (err) {
       const { status, message } = getErrorMessage(err);
       res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/convert-mp4', uploadExportVideo.single('video'), async (req, res) => {
+    req.setTimeout(10 * 60 * 1000);
+    res.setTimeout(10 * 60 * 1000);
+
+    const inputFile = req.file;
+    if (!inputFile) {
+      res.status(400).json({ error: 'Rendered video file is required for MP4 conversion.' });
+      return;
+    }
+
+    const outputPath = path.join(UPLOAD_DIR, `${crypto.randomUUID()}.mp4`);
+    const cleanupFiles = () => {
+      fs.unlink(inputFile.path, () => {});
+      fs.unlink(outputPath, () => {});
+    };
+
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          inputFile.path,
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '20',
+          '-pix_fmt',
+          'yuv420p',
+          '-vf',
+          'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+          '-vsync',
+          'cfr',
+          '-r',
+          '30',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '192k',
+          '-movflags',
+          '+faststart',
+          outputPath,
+        ],
+        { maxBuffer: 10 * 1024 * 1024 }
+      );
+
+      res.setHeader('Content-Type', 'video/mp4');
+      res.sendFile(outputPath, (sendErr) => {
+        cleanupFiles();
+        if (sendErr && !res.headersSent) {
+          res.status(500).json({ error: 'Failed to stream converted MP4 file.' });
+        }
+      });
+    } catch (err) {
+      cleanupFiles();
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: `MP4 encoding failed: ${msg}` });
     }
   });
 

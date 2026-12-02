@@ -194,11 +194,19 @@ export const VideoStage: React.FC<VideoStageProps> = ({
     audio.volume = Math.max(0, Math.min(1, voiceoverVolume));
     audio.preservesPitch = true;
 
-    const slotDuration = Math.max(0.35, seg.endTime - seg.startTime);
-    const estDuration = seg.audioDuration ?? slotDuration;
+    const segIdx = sortedSegments.findIndex((s) => s.id === seg.id);
+    const nextSeg =
+      segIdx >= 0 && segIdx + 1 < sortedSegments.length ? sortedSegments[segIdx + 1] : null;
+    const totalDur = videoDuration > 0 ? videoDuration : seg.endTime;
+    const baseSlotDuration = Math.max(0.35, seg.endTime - seg.startTime);
+    const maxComfortEnd = nextSeg
+      ? Math.max(seg.endTime, Math.min(totalDur, nextSeg.startTime - 1.0))
+      : Math.max(seg.endTime, totalDur);
+    const slotDuration = Math.max(baseSlotDuration, maxComfortEnd - seg.startTime);
+    const estDuration = seg.audioDuration ?? baseSlotDuration;
     const computeFitRate = (dur: number) =>
       dur > slotDuration
-        ? Math.min(3.5, Math.max(1, dur / Math.max(0.3, slotDuration - 0.04)))
+        ? Math.min(3.0, Math.max(1, dur / Math.max(0.3, slotDuration - 0.04)))
         : 1;
 
     isVoicePlayingRef.current = true;
@@ -648,8 +656,10 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             <select
               value={narrationDepth}
               onChange={(e) => onNarrationDepthChange(e.target.value as NarrationDepth)}
-              disabled={isAnalyzing || isTranslating || isEnriching}
-              className="h-10 rounded-md border border-slate-700 bg-[#0B0F17] px-3 text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
+              disabled={
+                isAnalyzing || isTranslating || isEnriching || recapTone === 'dialogue-only'
+              }
+              className="h-10 rounded-md border border-slate-700 bg-[#0B0F17] px-3 text-sm text-slate-100 focus:border-blue-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
             >
               {NARRATION_DEPTHS.map((depth) => (
                 <option key={depth.id} value={depth.id}>
@@ -662,7 +672,9 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
         <p className="mt-2.5 text-xs text-slate-400">
           {RECAP_TONES.find((t) => t.id === recapTone)?.summary}{' '}
-          {NARRATION_DEPTHS.find((d) => d.id === narrationDepth)?.summary}
+          {recapTone === 'dialogue-only'
+            ? 'Silent scenes without speech stay silent.'
+            : NARRATION_DEPTHS.find((d) => d.id === narrationDepth)?.summary}
         </p>
 
         <div className="mt-4 flex flex-wrap items-center gap-3">
@@ -677,7 +689,9 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               ? 'Analyzing Video...'
               : hasAnalysis
                 ? 'Re-analyze Full Video'
-                : 'Analyze Video & Generate Script'}
+                : recapTone === 'dialogue-only'
+                  ? 'Extract & Translate Dialogue'
+                  : 'Analyze Video & Generate Script'}
           </button>
 
           {hasAnalysis && (
@@ -689,7 +703,13 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 className="inline-flex h-10 items-center gap-2 rounded-md border border-blue-500/40 bg-blue-500/10 px-4 text-sm font-medium text-blue-200 transition-colors hover:border-blue-400 hover:bg-blue-500/20 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${isEnriching ? 'animate-spin' : ''}`} />
-                {isEnriching ? 'Expanding Story...' : 'Expand & Connect Story'}
+                {isEnriching
+                  ? recapTone === 'dialogue-only'
+                    ? 'Refining Dialogue...'
+                    : 'Expanding Story...'
+                  : recapTone === 'dialogue-only'
+                    ? 'Refine Dialogue Translation'
+                    : 'Expand & Connect Story'}
               </button>
 
               <button

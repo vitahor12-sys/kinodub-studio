@@ -178,10 +178,13 @@ export async function buildMasterVoiceoverWav(
     const startAt = Math.max(0, Math.min(seg.startTime, Math.max(0, totalSeconds - 0.35)));
     const nextSeg = synthesized[i + 1];
     const nextBoundary = nextSeg ? Math.min(totalSeconds, nextSeg.startTime - 0.05) : totalSeconds;
-    const slotEnd = Math.min(seg.endTime, nextBoundary, totalSeconds);
+    const comfortBoundary = nextSeg
+      ? Math.max(seg.endTime, Math.min(nextBoundary, nextSeg.startTime - 1.0))
+      : totalSeconds;
+    const slotEnd = Math.min(comfortBoundary, nextBoundary, totalSeconds);
     const slotWindow = Math.max(0.35, slotEnd - startAt);
 
-    // Speed-fit with pitch preservation if TTS is longer than the video scene slot
+    // Speed-fit with pitch preservation only if TTS exceeds available breathing slot
     const fittedBuffer = fitAudioBufferToSlot(offlineCtx, decoded, slotWindow);
 
     const source = offlineCtx.createBufferSource();
@@ -263,10 +266,15 @@ export async function exportDubbedVideoWebm(
   });
 
   const duration = tempVideo.duration || 10;
-  const maxWidth = 1280;
-  const scale = tempVideo.videoWidth > maxWidth ? maxWidth / tempVideo.videoWidth : 1;
-  const width = Math.max(320, Math.round((tempVideo.videoWidth || 1280) * scale));
-  const height = Math.max(180, Math.round((tempVideo.videoHeight || 720) * scale));
+  const maxDim = 1280;
+  const sourceW = tempVideo.videoWidth || 1280;
+  const sourceH = tempVideo.videoHeight || 720;
+  const longest = Math.max(sourceW, sourceH);
+  const scale = longest > maxDim ? maxDim / longest : 1;
+  const rawW = Math.max(320, Math.round(sourceW * scale));
+  const rawH = Math.max(180, Math.round(sourceH * scale));
+  const width = rawW - (rawW % 2);
+  const height = rawH - (rawH % 2);
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -379,7 +387,10 @@ export async function exportDubbedVideoWebm(
         const nextBoundary = nextItem
           ? Math.min(duration, nextItem.seg.startTime - 0.05)
           : duration;
-        const slotEnd = Math.min(seg.endTime, nextBoundary, duration);
+        const comfortBoundary = nextItem
+          ? Math.max(seg.endTime, Math.min(nextBoundary, nextItem.seg.startTime - 1.0))
+          : duration;
+        const slotEnd = Math.min(comfortBoundary, nextBoundary, duration);
         const slotWindow = Math.max(0.35, slotEnd - startOffset);
 
         const fittedBuffer = fitAudioBufferToSlot(audioCtx, buffer, slotWindow);
@@ -471,4 +482,53 @@ export async function exportDubbedVideoWebm(
       }
     });
   });
+}
+
+export async function exportDubbedVideoMp4(
+  videoUrl: string,
+  segments: RecapSegment[],
+  originalVolume: number,
+  voiceoverVolume: number,
+  onProgress: (percent: number, stage: 'render' | 'encode') => void,
+  signal?: AbortSignal,
+  subtitleScale = 1
+): Promise<Blob> {
+  const webmBlob = await exportDubbedVideoWebm(
+    videoUrl,
+    segments,
+    originalVolume,
+    voiceoverVolume,
+    (pct) => onProgress(Math.min(85, Math.round(pct * 0.85)), 'render'),
+    signal,
+    subtitleScale
+  );
+
+  if (signal?.aborted) {
+    throw new Error('Video export cancelled.');
+  }
+
+  onProgress(90, 'encode');
+  const formData = new FormData();
+  formData.append('video', webmBlob, 'dubbed-render.webm');
+
+  const res = await fetch('/api/convert-mp4', {
+    method: 'POST',
+    body: formData,
+    signal,
+  });
+
+  if (!res.ok) {
+    let errMsg = 'MP4 conversion failed.';
+    try {
+      const data = await res.json();
+      if (data?.error) errMsg = data.error;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new Error(errMsg);
+  }
+
+  const mp4Blob = await res.blob();
+  onProgress(100, 'encode');
+  return mp4Blob;
 }

@@ -2,7 +2,7 @@ export type SpeakerGender = 'Male' | 'Female';
 
 export type SegmentType = 'narration' | 'dialogue';
 
-export type RecapTone = 'movie-recap' | 'documentary' | 'dramatic-dub' | 'fast-cut';
+export type RecapTone = 'movie-recap' | 'documentary' | 'dramatic-dub' | 'fast-cut' | 'dialogue-only';
 
 export type NarrationDepth = 'balanced' | 'detailed' | 'continuous';
 
