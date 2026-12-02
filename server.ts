@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -10,6 +11,35 @@ import multer from 'multer';
 import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
 
 const execFileAsync = promisify(execFile);
+const require = createRequire(import.meta.url);
+
+function resolveFfmpegBinary(): string {
+  const candidates: string[] = [];
+  if (process.env.FFMPEG_PATH) {
+    candidates.push(process.env.FFMPEG_PATH);
+  }
+  try {
+    const staticBin = require('ffmpeg-static') as string | null;
+    if (staticBin) {
+      candidates.push(staticBin);
+    }
+  } catch {
+    // ignore if ffmpeg-static unavailable
+  }
+  candidates.push('/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg');
+
+  for (const binPath of candidates) {
+    if (binPath && fs.existsSync(binPath)) {
+      try {
+        fs.chmodSync(binPath, 0o755);
+      } catch {
+        // ignore chmod errors on read-only paths
+      }
+      return binPath;
+    }
+  }
+  return 'ffmpeg';
+}
 
 const PORT = Number(process.env.PORT || 3000);
 const UPLOAD_DIR = path.join(os.tmpdir(), 'kinodub-uploads');
@@ -1409,8 +1439,9 @@ async function startServer() {
     };
 
     try {
+      const ffmpegBin = resolveFfmpegBinary();
       await execFileAsync(
-        'ffmpeg',
+        ffmpegBin,
         [
           '-y',
           '-i',
