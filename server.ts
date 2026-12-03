@@ -10,10 +10,10 @@ import multer from 'multer';
 import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
 import {
   buildServerMasterWavFile,
+  ensureFfmpegBinary,
   extractAnalysisChunk,
   generateAssSubtitleFile,
   probeMediaFile,
-  resolveFfmpegBinary,
   runServerMp4Export,
   type ServerExportSegment,
 } from './serverMedia.ts';
@@ -1204,7 +1204,7 @@ async function runAnalysisJob(
     job.progressPct = 3;
     job.statusMessage = 'Inspecting video stream and duration...';
 
-    const ffmpegBin = resolveFfmpegBinary();
+    const ffmpegBin = await ensureFfmpegBinary();
     const probe =
       videoRec.durationSeconds > 0
         ? {
@@ -1436,7 +1436,7 @@ async function runExportJob(
     job.progressPct = 28;
     job.statusMessage = 'Encoding H.264 MP4 with mixed audio and burned-in subtitles...';
 
-    const ffmpegBin = resolveFfmpegBinary();
+    const ffmpegBin = await ensureFfmpegBinary();
     const { exportWidth, exportHeight } = generateAssSubtitleFile(
       assPath,
       videoRec.width,
@@ -1566,8 +1566,18 @@ async function startServer() {
         return;
       }
 
-      const ffmpegBin = resolveFfmpegBinary();
-      const probe = await probeMediaFile(ffmpegBin, rec.filePath);
+      let probe = {
+        durationSeconds: 0,
+        width: 1280,
+        height: 720,
+        hasAudio: true,
+      };
+      try {
+        const ffmpegBin = await ensureFfmpegBinary();
+        probe = await probeMediaFile(ffmpegBin, rec.filePath);
+      } catch (probeErr) {
+        console.warn('Upload media probe warning:', probeErr instanceof Error ? probeErr.message : probeErr);
+      }
       const stat = fs.statSync(rec.filePath);
       rec.totalSize = stat.size;
       rec.durationSeconds = probe.durationSeconds;
@@ -2267,7 +2277,7 @@ async function startServer() {
     };
 
     try {
-      const ffmpegBin = resolveFfmpegBinary();
+      const ffmpegBin = await ensureFfmpegBinary();
       await execFileAsync(
         ffmpegBin,
         [
@@ -2346,6 +2356,9 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`KinoDub Studio server running on http://0.0.0.0:${PORT}`);
+    void ensureFfmpegBinary().catch((err) => {
+      console.warn('FFmpeg background pre-warm note:', err instanceof Error ? err.message : err);
+    });
   });
 }
 

@@ -1,13 +1,19 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { createGunzip, gunzipSync } from 'node:zlib';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
 const __dirnameCompat = path.dirname(fileURLToPath(import.meta.url));
+const RUNTIME_BIN_DIR = path.join(os.tmpdir(), 'kinodub-bin');
+const RUNTIME_FFMPEG_PATH = path.join(RUNTIME_BIN_DIR, 'ffmpeg');
 
 export interface MediaProbeInfo {
   durationSeconds: number;
@@ -25,7 +31,10 @@ export interface ServerExportSegment {
   audioBase64?: string;
 }
 
-function isExecutableBinary(filePath: string): boolean {
+let verifiedFfmpegPath: string | null = null;
+let ffmpegInitPromise: Promise<string> | null = null;
+
+function isCandidateFile(filePath: string): boolean {
   try {
     if (!filePath || !fs.existsSync(filePath)) return false;
     const st = fs.statSync(filePath);
@@ -41,12 +50,14 @@ function isExecutableBinary(filePath: string): boolean {
   }
 }
 
-export function resolveFfmpegBinary(): string {
+function collectFfmpegCandidates(): string[] {
   const candidates: string[] = [];
 
   if (process.env.FFMPEG_PATH) {
     candidates.push(process.env.FFMPEG_PATH);
   }
+
+  candidates.push(RUNTIME_FFMPEG_PATH);
 
   try {
     const staticBin = require('ffmpeg-static') as string | null;
@@ -86,13 +97,150 @@ export function resolveFfmpegBinary(): string {
     }
   }
 
-  for (const binPath of candidates) {
-    if (isExecutableBinary(binPath)) {
+  return [...new Set(candidates)];
+}
+
+async function verifyRunnableBinary(binPath: string): Promise<boolean> {
+  if (!isCandidateFile(binPath)) return false;
+  try {
+    await execFileAsync(binPath, ['-version'], { timeout: 5000, maxBuffer: 512 * 1024 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function extractTarFile(tarBuffer: Buffer, targetSuffix: string): Buffer | null {
+  let offset = 0;
+  while (offset + 512 <= tarBuffer.length) {
+    const header = tarBuffer.subarray(offset, offset + 512);
+    if (header.every((b) => b === 0)) break;
+
+    const rawName = header.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const rawPrefix = header.subarray(345, 500).toString('utf8').replace(/\0.*$/, '');
+    const fullName = rawPrefix ? `${rawPrefix}/${rawName}` : rawName;
+    const sizeOctal = header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim();
+    const fileSize = sizeOctal ? parseInt(sizeOctal, 8) : 0;
+    const typeFlag = header[156];
+
+    const dataStart = offset + 512;
+    const paddedSize = Math.ceil(fileSize / 512) * 512;
+
+    if ((typeFlag === 0 || typeFlag === 48) && fileSize > 100_000 && fullName.endsWith(targetSuffix)) {
+      return tarBuffer.subarray(dataStart, dataStart + fileSize);
+    }
+
+    offset = dataStart + paddedSize;
+  }
+  return null;
+}
+
+async function downloadRuntimeFfmpeg(): Promise<string> {
+  fs.mkdirSync(RUNTIME_BIN_DIR, { recursive: true });
+  const tmpOut = `${RUNTIME_FFMPEG_PATH}.${process.pid}.tmp`;
+  const plat = process.platform;
+  const arch = process.arch;
+
+  const errors: string[] = [];
+
+  // Source 1: ffmpeg-static GitHub release (.gz)
+  const githubUrl = `https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-${plat}-${arch}.gz`;
+  try {
+    const res = await fetch(githubUrl, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    await pipeline(
+      Readable.fromWeb(res.body as unknown as Parameters<typeof Readable.fromWeb>[0]),
+      createGunzip(),
+      fs.createWriteStream(tmpOut)
+    );
+    fs.chmodSync(tmpOut, 0o755);
+    if (await verifyRunnableBinary(tmpOut)) {
+      fs.renameSync(tmpOut, RUNTIME_FFMPEG_PATH);
+      return RUNTIME_FFMPEG_PATH;
+    }
+    throw new Error('Downloaded binary failed -version check');
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpOut);
+    } catch {
+      // ignore cleanup error
+    }
+    errors.push(`GitHub (${err instanceof Error ? err.message : String(err)})`);
+  }
+
+  // Source 2: npm registry tarball (@ffmpeg-installer/linux-x64 or matching platform-arch)
+  const pkgSuffix = `${plat}-${arch}`;
+  const npmUrl = `https://registry.npmjs.org/@ffmpeg-installer/${pkgSuffix}/-/${pkgSuffix}-4.1.0.tgz`;
+  try {
+    const res = await fetch(npmUrl, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const tgzBuf = Buffer.from(await res.arrayBuffer());
+    const tarBuf = gunzipSync(tgzBuf);
+    const binBuf = extractTarFile(tarBuf, '/ffmpeg');
+    if (!binBuf) {
+      throw new Error('FFmpeg binary entry missing in npm tarball');
+    }
+    fs.writeFileSync(tmpOut, binBuf);
+    fs.chmodSync(tmpOut, 0o755);
+    if (await verifyRunnableBinary(tmpOut)) {
+      fs.renameSync(tmpOut, RUNTIME_FFMPEG_PATH);
+      return RUNTIME_FFMPEG_PATH;
+    }
+    throw new Error('Extracted npm binary failed -version check');
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpOut);
+    } catch {
+      // ignore cleanup error
+    }
+    errors.push(`npm (${err instanceof Error ? err.message : String(err)})`);
+  }
+
+  throw new Error(`Unable to provision FFmpeg binary on server (${errors.join('; ')}).`);
+}
+
+export async function ensureFfmpegBinary(): Promise<string> {
+  if (verifiedFfmpegPath && isCandidateFile(verifiedFfmpegPath)) {
+    return verifiedFfmpegPath;
+  }
+
+  if (!ffmpegInitPromise) {
+    ffmpegInitPromise = (async () => {
+      for (const candidate of collectFfmpegCandidates()) {
+        if (await verifyRunnableBinary(candidate)) {
+          verifiedFfmpegPath = candidate;
+          return candidate;
+        }
+      }
+
+      const downloaded = await downloadRuntimeFfmpeg();
+      verifiedFfmpegPath = downloaded;
+      return downloaded;
+    })().finally(() => {
+      ffmpegInitPromise = null;
+    });
+  }
+
+  return ffmpegInitPromise;
+}
+
+export function resolveFfmpegBinary(): string {
+  for (const binPath of collectFfmpegCandidates()) {
+    if (isCandidateFile(binPath)) {
       return binPath;
     }
   }
-
-  throw new Error('FFmpeg binary not found on server. Verify @ffmpeg-installer/linux-x64 or FFMPEG_PATH.');
+  return RUNTIME_FFMPEG_PATH;
 }
 
 export async function probeMediaFile(
