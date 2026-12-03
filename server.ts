@@ -198,18 +198,62 @@ function createAiClient(apiKey: string): GoogleGenAI {
   });
 }
 
+function extractFullErrorText(err: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = err;
+  for (let depth = 0; depth < 4 && current; depth++) {
+    if (current instanceof Error) {
+      parts.push(current.message);
+      const withCode = current as Error & { code?: string; status?: number; cause?: unknown };
+      if (withCode.code) parts.push(String(withCode.code));
+      if (withCode.status) parts.push(String(withCode.status));
+      current = withCode.cause;
+    } else if (typeof current === 'object') {
+      const obj = current as { message?: unknown; code?: unknown; cause?: unknown };
+      if (obj.message) parts.push(String(obj.message));
+      if (obj.code) parts.push(String(obj.code));
+      current = obj.cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return parts.join(' ');
+}
+
 function isTransientApiError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
+  const lower = extractFullErrorText(err).toLowerCase();
   return (
-    msg.includes('429') ||
-    msg.includes('503') ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('RESOURCE_EXHAUSTED')
+    lower.includes('429') ||
+    lower.includes('500') ||
+    lower.includes('502') ||
+    lower.includes('503') ||
+    lower.includes('504') ||
+    lower.includes('unavailable') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('internal') ||
+    lower.includes('fetch failed') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('econnreset') ||
+    lower.includes('etimedout') ||
+    lower.includes('epipe') ||
+    lower.includes('eai_again') ||
+    lower.includes('enotfound') ||
+    lower.includes('econnrefused') ||
+    lower.includes('und_err_') ||
+    lower.includes('socket hang up') ||
+    lower.includes('socket') ||
+    lower.includes('terminated') ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('unexpected end of json') ||
+    lower.includes('unterminated string in json')
   );
 }
 
 function isKeyOrQuotaRejectionError(err: unknown): boolean {
-  const msg = (err instanceof Error ? err.message : String(err)).toUpperCase();
+  const msg = extractFullErrorText(err).toUpperCase();
   return (
     msg.includes('429') ||
     msg.includes('RESOURCE_EXHAUSTED') ||
@@ -231,7 +275,7 @@ function isFallbackEligibleError(err: unknown, hasNextKey = false): boolean {
     return false;
   }
   if (isTransientApiError(err)) return true;
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = extractFullErrorText(err);
   return msg.includes('404') || msg.includes('NOT_FOUND');
 }
 
@@ -629,25 +673,32 @@ function normalizeCharactersAndSegments(
 
 function getErrorMessage(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
+  const full = extractFullErrorText(err);
   if (raw.includes('GEMINI_API_KEY')) {
     return { status: 500, message: raw };
   }
-  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED')) {
+  if (full.includes('API_KEY_INVALID') || full.includes('PERMISSION_DENIED')) {
     return {
       status: 403,
       message: 'Gemini API key is invalid or unauthorized. Check Settings > Secrets.',
     };
   }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+  if (full.includes('RESOURCE_EXHAUSTED') || full.includes('429')) {
     return {
       status: 429,
       message: 'Rate limit reached on the Gemini API. Wait a few seconds and try again.',
     };
   }
-  if (raw.includes('UNAVAILABLE') || raw.includes('503')) {
+  if (full.includes('UNAVAILABLE') || full.includes('503')) {
     return {
       status: 503,
       message: 'Gemini models are temporarily experiencing high demand. Please try again in a few moments.',
+    };
+  }
+  if (full.toLowerCase().includes('fetch failed')) {
+    return {
+      status: 502,
+      message: `Network connection to Gemini interrupted (${full.trim()}). Click Extract again to resume from your saved progress.`,
     };
   }
   return { status: 500, message: raw || 'Unexpected server error.' };
@@ -690,9 +741,20 @@ interface ExportJobRecord {
   createdAt: number;
 }
 
+interface AnalysisCheckpointRecord {
+  nextChunkIndex: number;
+  totalChunks: number;
+  mergedCharacters: NormalizedCharacter[];
+  allSegments: NormalizedSegment[];
+  detectedSourceLanguage: string;
+  partSynopses: string[];
+  updatedAt: number;
+}
+
 const uploadedVideos = new Map<string, UploadedVideoRecord>();
 const analysisJobs = new Map<string, AnalysisJobRecord>();
 const exportJobs = new Map<string, ExportJobRecord>();
+const analysisCheckpoints = new Map<string, AnalysisCheckpointRecord>();
 
 async function generateMetadataWithGemini(params: {
   title?: string;
@@ -824,10 +886,14 @@ async function analyzeClipWithGemini(params: {
     let remoteFileName: string | undefined;
 
     try {
-      const uploaded = await ai.files.upload({
-        file: clipPath,
-        config: { mimeType },
-      });
+      const uploaded = await withRetry(
+        () =>
+          ai.files.upload({
+            file: clipPath,
+            config: { mimeType },
+          }),
+        4
+      );
 
       if (!uploaded.name) {
         throw new Error('Failed to register uploaded video with Gemini Files API.');
@@ -841,7 +907,10 @@ async function analyzeClipWithGemini(params: {
           throw new Error('Video processing timed out while Gemini prepared the clip.');
         }
         await new Promise((r) => setTimeout(r, 2000));
-        activeFile = await ai.files.get({ name: remoteFileName });
+        activeFile = await withRetry(
+          () => ai.files.get({ name: remoteFileName! }),
+          4
+        );
       }
 
       if (activeFile.state === 'FAILED' || !activeFile.uri) {
@@ -1282,12 +1351,26 @@ async function runAnalysisJob(
     const effectiveTotal = totalDuration > 0 ? totalDuration : chunkSeconds;
     const totalChunks = Math.max(1, Math.ceil(effectiveTotal / chunkSeconds));
 
-    let mergedCharacters: NormalizedCharacter[] = [];
-    const allSegments: NormalizedSegment[] = [];
-    let detectedSourceLanguage = 'Foreign Language';
-    const partSynopses: string[] = [];
+    const checkpointKey = `${videoRec.id}|${options.targetLanguage}|${options.recapTone}|${options.narrationDepth}`;
+    const savedCp = analysisCheckpoints.get(checkpointKey);
+    const canResume =
+      Boolean(savedCp) &&
+      savedCp!.totalChunks === totalChunks &&
+      savedCp!.nextChunkIndex > 0 &&
+      savedCp!.nextChunkIndex < totalChunks;
 
-    for (let i = 0; i < totalChunks; i++) {
+    let startChunkIndex = canResume ? savedCp!.nextChunkIndex : 0;
+    let mergedCharacters: NormalizedCharacter[] = canResume ? [...savedCp!.mergedCharacters] : [];
+    const allSegments: NormalizedSegment[] = canResume ? [...savedCp!.allSegments] : [];
+    let detectedSourceLanguage = canResume ? savedCp!.detectedSourceLanguage : 'Foreign Language';
+    const partSynopses: string[] = canResume ? [...savedCp!.partSynopses] : [];
+    if (canResume) {
+      job.segmentsCount = allSegments.length;
+      job.progressPct = Math.max(5, Math.min(88, Math.round((startChunkIndex / totalChunks) * 85) + 5));
+      job.statusMessage = `Resuming from part ${startChunkIndex + 1}/${totalChunks} (${allSegments.length} scenes restored)...`;
+    }
+
+    for (let i = startChunkIndex; i < totalChunks; i++) {
       const chunkStart = i * chunkSeconds;
       const chunkEnd = Math.min(effectiveTotal, (i + 1) * chunkSeconds);
       const chunkDur = Math.max(1, chunkEnd - chunkStart);
@@ -1297,7 +1380,7 @@ async function runAnalysisJob(
       job.statusMessage = `Preparing part ${i + 1}/${totalChunks} (${formatHhMmSs(chunkStart)} – ${formatHhMmSs(chunkEnd)})...`;
 
       try {
-        if (i > 0) {
+        if (i > startChunkIndex) {
           await new Promise((r) => setTimeout(r, 1200));
         }
 
@@ -1314,7 +1397,7 @@ async function runAnalysisJob(
         job.statusMessage = `Analyzing part ${i + 1}/${totalChunks} (${formatHhMmSs(chunkStart)} – ${formatHhMmSs(chunkEnd)})...`;
 
         let chunkResult!: Awaited<ReturnType<typeof analyzeClipWithGemini>>;
-        for (let busyAttempt = 1; busyAttempt <= 3; busyAttempt++) {
+        for (let busyAttempt = 1; busyAttempt <= 4; busyAttempt++) {
           try {
             chunkResult = await analyzeClipWithGemini({
               clipPath: chunkPath,
@@ -1337,11 +1420,11 @@ async function runAnalysisJob(
             });
             break;
           } catch (chunkErr) {
-            if (!isTransientApiError(chunkErr) || busyAttempt === 3) {
+            if (!isTransientApiError(chunkErr) || busyAttempt === 4) {
               throw chunkErr;
             }
-            const waitSec = busyAttempt * 10;
-            job.statusMessage = `Gemini busy on part ${i + 1}/${totalChunks} — auto-retrying in ${waitSec}s...`;
+            const waitSec = busyAttempt * 8;
+            job.statusMessage = `Connection/API hiccup on part ${i + 1}/${totalChunks} — auto-retrying in ${waitSec}s...`;
             await new Promise((r) => setTimeout(r, waitSec * 1000));
             job.statusMessage = `Retrying part ${i + 1}/${totalChunks} (${formatHhMmSs(chunkStart)} – ${formatHhMmSs(chunkEnd)})...`;
           }
@@ -1377,10 +1460,23 @@ async function runAnalysisJob(
           });
         }
         job.segmentsCount = allSegments.length;
+
+        // Save checkpoint so progress is preserved across temporary disconnects
+        analysisCheckpoints.set(checkpointKey, {
+          nextChunkIndex: i + 1,
+          totalChunks,
+          mergedCharacters: [...mergedCharacters],
+          allSegments: [...allSegments],
+          detectedSourceLanguage,
+          partSynopses: [...partSynopses],
+          updatedAt: Date.now(),
+        });
       } finally {
         fs.unlink(chunkPath, () => {});
       }
     }
+
+    analysisCheckpoints.delete(checkpointKey);
 
     const finalNormalized = normalizeCharactersAndSegments(
       [],

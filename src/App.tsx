@@ -124,9 +124,21 @@ export default function App() {
       }
 
       const jobId = String(startData.jobId);
+      let consecutivePollErrors = 0;
       while (true) {
         await new Promise((r) => setTimeout(r, 2000));
-        const pollRes = await fetch(`/api/analyze-jobs/${encodeURIComponent(jobId)}`);
+        let pollRes: Response;
+        try {
+          pollRes = await fetch(`/api/analyze-jobs/${encodeURIComponent(jobId)}`);
+          consecutivePollErrors = 0;
+        } catch (pollErr) {
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors >= 8) {
+            throw pollErr;
+          }
+          setAnalyzeStatus('Reconnecting to analysis progress...');
+          continue;
+        }
         const job = await pollRes.json();
         if (!pollRes.ok) {
           throw new Error(job.error || 'Lost connection to video analysis job.');
