@@ -7,12 +7,17 @@ import {
   exportDubbedVideoWebm,
   exportScriptTxt,
   exportSubtitlesSrt,
+  exportViaServerJob,
+  uploadVideoInChunks,
 } from '../utils/audioMixer';
 
 interface ExportViewProps {
   analysis: ProjectAnalysis | null;
+  videoFile: File | null;
   videoUrl: string | null;
   videoDuration: number;
+  serverVideoId: string | null;
+  onServerVideoUploaded: (id: string) => void;
   narratorVoice: string;
   targetLanguage: string;
   originalVolume: number;
@@ -38,8 +43,11 @@ function triggerDownload(blob: Blob, filename: string) {
 
 export const ExportView: React.FC<ExportViewProps> = ({
   analysis,
+  videoFile,
   videoUrl,
   videoDuration,
+  serverVideoId,
+  onServerVideoUploaded,
   narratorVoice,
   targetLanguage,
   originalVolume,
@@ -85,14 +93,51 @@ export const ExportView: React.FC<ExportViewProps> = ({
 
   const handleExportWav = async () => {
     setExportError(null);
-    setExportStatus('Rendering timeline-synced master WAV...');
+    setVideoProgress(0);
+    setExportStatus('Building timeline-synced master WAV on server...');
+    const controller = new AbortController();
+    abortRef.current = controller;
     try {
-      const wavBlob = await buildMasterVoiceoverWav(analysis.segments, videoDuration);
-      triggerDownload(wavBlob, `${safeSlug}-voiceover.wav`);
+      const { downloadUrl, filename } = await exportViaServerJob({
+        format: 'wav',
+        videoDuration,
+        segments: analysis.segments,
+        originalVolume,
+        voiceoverVolume,
+        subtitleScale,
+        fileSlug: safeSlug,
+        onProgress: (pct, statusText) => {
+          setVideoProgress(pct);
+          if (statusText) setExportStatus(statusText);
+        },
+        signal: controller.signal,
+      });
+      const a = document.createElement('a');
+      a.href = downloadUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
       setExportStatus('Master voiceover WAV downloaded.');
     } catch (err) {
+      if (videoDuration <= 1800 && !(err instanceof Error && err.message.includes('cancelled'))) {
+        try {
+          setExportStatus('Rendering WAV locally...');
+          const wavBlob = await buildMasterVoiceoverWav(analysis.segments, videoDuration);
+          triggerDownload(wavBlob, `${safeSlug}-voiceover.wav`);
+          setExportStatus('Master voiceover WAV downloaded.');
+          return;
+        } catch (fallbackErr) {
+          setExportError(fallbackErr instanceof Error ? fallbackErr.message : 'WAV export failed.');
+          setExportStatus(null);
+          return;
+        }
+      }
       setExportError(err instanceof Error ? err.message : 'WAV export failed.');
       setExportStatus(null);
+    } finally {
+      setVideoProgress(null);
+      abortRef.current = null;
     }
   };
 
@@ -122,11 +167,52 @@ export const ExportView: React.FC<ExportViewProps> = ({
 
     setExportError(null);
     setVideoProgress(0);
-    setExportStatus('Rendering dubbed video with mixed audio and subtitles...');
+    setExportStatus('Preparing server-side H.264 MP4 export...');
     const controller = new AbortController();
     abortRef.current = controller;
 
     try {
+      let activeServerVideoId = serverVideoId;
+      if (!activeServerVideoId && videoFile) {
+        setExportStatus('Uploading source video to server for MP4 rendering...');
+        const uploaded = await uploadVideoInChunks(
+          videoFile,
+          (pct) => {
+            setVideoProgress(Math.round(pct * 0.2));
+            setExportStatus(`Uploading video to server (${pct}%)...`);
+          },
+          controller.signal
+        );
+        activeServerVideoId = uploaded.serverVideoId;
+        onServerVideoUploaded(activeServerVideoId);
+      }
+
+      if (activeServerVideoId) {
+        const { downloadUrl, filename } = await exportViaServerJob({
+          serverVideoId: activeServerVideoId,
+          format: 'mp4',
+          videoDuration,
+          segments: analysis.segments,
+          originalVolume,
+          voiceoverVolume,
+          subtitleScale,
+          fileSlug: safeSlug,
+          onProgress: (pct, statusText) => {
+            setVideoProgress(pct);
+            if (statusText) setExportStatus(statusText);
+          },
+          signal: controller.signal,
+        });
+        const a = document.createElement('a');
+        a.href = downloadUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setExportStatus('Dubbed video (.mp4) downloaded.');
+        return;
+      }
+
       const mp4Blob = await exportDubbedVideoMp4(
         videoUrl,
         analysis.segments,
@@ -216,8 +302,8 @@ export const ExportView: React.FC<ExportViewProps> = ({
               Dubbed Video (.mp4 / .webm)
             </div>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-              Combines your source video, ducked original audio, synchronized narrator &amp;
-              character voiceovers, and burned-in subtitles into standard H.264 MP4 or WebM.
+              Combines your source video, ducked original audio, synchronized voiceovers, and
+              burned-in subtitles. Server-side FFmpeg MP4 export supports long 2h+ movies quickly.
             </p>
           </div>
           <div className="mt-4 flex flex-wrap items-center gap-2">

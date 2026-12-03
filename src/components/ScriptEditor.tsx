@@ -37,6 +37,7 @@ interface ScriptEditorProps {
   onSeekTo: (time: number, segId: string) => void;
   onSynthesizeSegment: (segId: string) => void;
   onSynthesizeAll: (onlyMissing: boolean) => void;
+  onStopBatchTts?: () => void;
 }
 
 export const ScriptEditor: React.FC<ScriptEditorProps> = ({
@@ -56,6 +57,7 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   onSeekTo,
   onSynthesizeSegment,
   onSynthesizeAll,
+  onStopBatchTts,
 }) => {
   const [filterType, setFilterType] = useState<'all' | SegmentType | 'seo'>('all');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -171,8 +173,20 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                 ? `Synthesizing ${batchProgress.done}/${batchProgress.total}...`
                 : synthesizedCount === segments.length
                   ? 'Regenerate All Audio'
-                  : 'Generate All Voiceovers'}
+                  : synthesizedCount > 0
+                    ? `Generate Missing (${segments.length - synthesizedCount})`
+                    : 'Generate All Voiceovers'}
             </button>
+
+            {isBatchSynthesizing && onStopBatchTts && (
+              <button
+                type="button"
+                onClick={onStopBatchTts}
+                className="inline-flex h-9 items-center rounded-md border border-red-500/40 bg-red-500/10 px-3 text-xs font-medium text-red-300 hover:bg-red-500/20 whitespace-nowrap shrink-0"
+              >
+                Stop
+              </button>
+            )}
 
             <button
               type="button"

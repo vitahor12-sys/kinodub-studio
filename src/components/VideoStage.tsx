@@ -23,6 +23,7 @@ interface VideoStageProps {
   activeSegmentId: string | null;
   isAnalyzing: boolean;
   analyzeStatus: string;
+  analyzeProgress?: number | null;
   analyzeError: string | null;
   hasAnalysis: boolean;
   originalVolume: number;
@@ -58,6 +59,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   activeSegmentId,
   isAnalyzing,
   analyzeStatus,
+  analyzeProgress,
   analyzeError,
   hasAnalysis,
   originalVolume,
@@ -384,7 +386,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             actions, and audio from start to finish.
           </p>
           <p className="mt-2 text-xs text-slate-500">
-            MP4, WebM, MOV, MKV · Up to 250 MB · Free-tier Gemini processing
+            MP4, WebM, MOV, MKV · Supports short clips &amp; long movies (2h+)
           </p>
           <button
             type="button"
@@ -575,7 +577,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               {sortedSegments.map((seg) => {
                 const leftPct = (seg.startTime / effectiveDuration) * 100;
                 const widthPct = Math.max(
-                  1.5,
+                  0.25,
                   ((seg.endTime - seg.startTime) / effectiveDuration) * 100
                 );
                 const isSelected = seg.id === activeSegmentId || seg.id === activeSegment?.id;
@@ -724,8 +726,23 @@ export const VideoStage: React.FC<VideoStageProps> = ({
           )}
         </div>
 
-        {(isAnalyzing || isTranslating || isEnriching) && analyzeStatus && (
-          <p className="mt-3 text-xs text-blue-300">{analyzeStatus}</p>
+        {(isAnalyzing || isTranslating || isEnriching || Boolean(analyzeStatus)) && analyzeStatus && (
+          <div className="mt-3 space-y-1.5">
+            <div className="flex items-center justify-between text-xs text-blue-300">
+              <span>{analyzeStatus}</span>
+              {typeof analyzeProgress === 'number' && (
+                <span className="tabular-time">{analyzeProgress}%</span>
+              )}
+            </div>
+            {typeof analyzeProgress === 'number' && (
+              <div className="h-1.5 w-full overflow-hidden rounded bg-slate-800">
+                <div
+                  style={{ width: `${Math.max(2, Math.min(100, analyzeProgress))}%` }}
+                  className="h-full bg-blue-500 transition-all duration-300"
+                />
+              </div>
+            )}
+          </div>
         )}
 
         {analyzeError && (

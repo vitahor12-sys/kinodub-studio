@@ -2,48 +2,31 @@ import 'dotenv/config';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import express from 'express';
 import multer from 'multer';
 import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
+import {
+  buildServerMasterWavFile,
+  extractAnalysisChunk,
+  generateAssSubtitleFile,
+  probeMediaFile,
+  resolveFfmpegBinary,
+  runServerMp4Export,
+  type ServerExportSegment,
+} from './serverMedia.ts';
 
 const execFileAsync = promisify(execFile);
-const require = createRequire(import.meta.url);
-
-function resolveFfmpegBinary(): string {
-  const candidates: string[] = [];
-  if (process.env.FFMPEG_PATH) {
-    candidates.push(process.env.FFMPEG_PATH);
-  }
-  try {
-    const staticBin = require('ffmpeg-static') as string | null;
-    if (staticBin) {
-      candidates.push(staticBin);
-    }
-  } catch {
-    // ignore if ffmpeg-static unavailable
-  }
-  candidates.push('/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg');
-
-  for (const binPath of candidates) {
-    if (binPath && fs.existsSync(binPath)) {
-      try {
-        fs.chmodSync(binPath, 0o755);
-      } catch {
-        // ignore chmod errors on read-only paths
-      }
-      return binPath;
-    }
-  }
-  return 'ffmpeg';
-}
 
 const PORT = Number(process.env.PORT || 3000);
 const UPLOAD_DIR = path.join(os.tmpdir(), 'kinodub-uploads');
+const TTS_CACHE_DIR = path.join(os.tmpdir(), 'kinodub-tts');
+const EXPORT_DIR = path.join(os.tmpdir(), 'kinodub-exports');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+fs.mkdirSync(TTS_CACHE_DIR, { recursive: true });
+fs.mkdirSync(EXPORT_DIR, { recursive: true });
 
 const ALLOWED_VIDEO_MIMES = new Set([
   'video/mp4',
@@ -86,7 +69,8 @@ function normalizeHashtags(raw: unknown): string[] {
     const cleaned = item
       .trim()
       .replace(/^#+/, '')
-      .replace(/[^\p{L}\p{N}_]+/gu, '');
+      // Preserve Unicode letters, combining marks/vowels (Khmer, Thai, Lao, Arabic, etc.), digits & underscores
+      .replace(/[^\p{L}\p{M}\p{N}_]+/gu, '');
     if (!cleaned) continue;
     const tag = `#${cleaned}`;
     const key = tag.toLowerCase();
@@ -117,6 +101,39 @@ function normalizeTags(raw: unknown): string[] {
     if (out.length >= 20) break;
   }
   return out;
+}
+
+function buildStrictMetadataDirective(targetLanguage: string): string {
+  const isEnglish = targetLanguage.trim().toLowerCase() === 'english';
+  return isEnglish
+    ? 'STRICT LANGUAGE RULE FOR METADATA: Write title, shortDescription, ALL 10-14 #hashtags (mix of popular trend + story-hook keywords), and ALL 12-18 SEO tags (plain phrases without #) naturally in English.'
+    : `STRICT LANGUAGE RULE FOR METADATA: You MUST write ALL 4 fields (title, shortDescription, ALL 10-14 #hashtags, and ALL 12-18 SEO tags) strictly in ${targetLanguage} (using ${targetLanguage} native script and words)! Do NOT write English hashtags (never copy English examples) or English tags when Target Language is ${targetLanguage}—write popular trend hashtags and story-hook hashtags natively in ${targetLanguage} without spaces inside each #hashtag.`;
+}
+
+function sampleTimelineSegments(segments: unknown[], maxCount = 75): Record<string, unknown>[] {
+  if (!Array.isArray(segments) || segments.length === 0) return [];
+  if (segments.length <= maxCount) {
+    return segments as Record<string, unknown>[];
+  }
+  const sampled: Record<string, unknown>[] = [];
+  const step = (segments.length - 1) / (maxCount - 1);
+  const used = new Set<number>();
+  for (let i = 0; i < maxCount; i++) {
+    const idx = Math.min(segments.length - 1, Math.round(i * step));
+    if (!used.has(idx)) {
+      used.add(idx);
+      sampled.push(segments[idx] as Record<string, unknown>);
+    }
+  }
+  return sampled;
+}
+
+function formatHhMmSs(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 const ANALYSIS_MODELS = [
@@ -634,12 +651,1001 @@ function getErrorMessage(err: unknown): { status: number; message: string } {
   return { status: 500, message: raw || 'Unexpected server error.' };
 }
 
+interface UploadedVideoRecord {
+  id: string;
+  filePath: string;
+  filename: string;
+  mimeType: string;
+  totalSize: number;
+  uploadedBytes: number;
+  durationSeconds: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+  createdAt: number;
+}
+
+interface AnalysisJobRecord {
+  id: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  progressPct: number;
+  statusMessage: string;
+  segmentsCount: number;
+  result?: unknown;
+  error?: string;
+  createdAt: number;
+}
+
+interface ExportJobRecord {
+  id: string;
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  progressPct: number;
+  statusMessage: string;
+  format: 'mp4' | 'wav';
+  outputPath?: string;
+  downloadName?: string;
+  error?: string;
+  createdAt: number;
+}
+
+const uploadedVideos = new Map<string, UploadedVideoRecord>();
+const analysisJobs = new Map<string, AnalysisJobRecord>();
+const exportJobs = new Map<string, ExportJobRecord>();
+
+async function generateMetadataWithGemini(params: {
+  title?: string;
+  synopsis?: string;
+  detectedSourceLanguage?: string;
+  targetLanguage: string;
+  recapTone?: string;
+  segments: unknown[];
+}): Promise<{
+  title: string;
+  shortDescription: string;
+  hashtags: string[];
+  tags: string[];
+}> {
+  const lang = params.targetLanguage.trim() || 'English';
+  const sampled = sampleTimelineSegments(params.segments, 75);
+  const compactContext = sampled.map((s) => ({
+    time: formatHhMmSs(Number(s.startTime || 0)),
+    type: String(s.segmentType || ''),
+    speaker: String(s.speakerName || ''),
+    visual: String(s.sceneVisual || '').slice(0, 140),
+    line: String(s.translatedText || s.originalDialogue || '').slice(0, 180),
+  }));
+
+  const prompt = [
+    `Based on this analyzed video script and visual breakdown, create high-performing publishing metadata strictly in ${lang}.`,
+    `Source language context: ${String(params.detectedSourceLanguage || 'Foreign Language')}.`,
+    `Video format/tone: ${String(params.recapTone || 'movie-recap')}.`,
+    params.title ? `Current working title: ${String(params.title)}` : '',
+    params.synopsis ? `Current synopsis: ${String(params.synopsis)}` : '',
+    '',
+    buildStrictMetadataDirective(lang),
+    '',
+    'Generate all 4 items strictly tailored to this exact video analysis:',
+    `1. title: A catchy, high-CTR movie/video hook title written in ${lang} (curiosity gap, emotional stakes, no clickbait lies).`,
+    `2. shortDescription: A punchy 2-4 sentence description written in ${lang} summarizing the core story hook, character conflict, and why viewers should watch until the end.`,
+    `3. hashtags: 10-14 hashtags starting with # written in ${lang} combining popular trend tags AND specific plot/genre/hook keywords from this video (NO spaces inside a single hashtag).`,
+    `4. tags: 12-18 popular searchable upload keyword tags (plain words/phrases WITHOUT #) written in ${lang} covering movie genre, story theme, recap/dub search phrases, and specific plot hooks.`,
+    '',
+    `Video Script & Visual Context JSON:\n${JSON.stringify(compactContext)}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const parsed = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
+    const response = await withModelFallback(
+      ANALYSIS_MODELS,
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction: `You are a viral film-recap & video SEO strategist. Every single output field (title, shortDescription, hashtags, tags) MUST strictly be written in ${lang}. Return strictly valid JSON matching the schema.`,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                shortDescription: { type: Type.STRING },
+                hashtags: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+                tags: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+              },
+              required: ['title', 'shortDescription', 'hashtags', 'tags'],
+            },
+          },
+        }),
+      hasNextKey
+    );
+
+    return JSON.parse((response.text ?? '{}').trim());
+  });
+
+  return {
+    title: String(parsed.title || params.title || 'Untitled Video Recap').trim(),
+    shortDescription: String(parsed.shortDescription || params.synopsis || '').trim(),
+    hashtags: normalizeHashtags(parsed.hashtags),
+    tags: normalizeTags(parsed.tags),
+  };
+}
+
+async function analyzeClipWithGemini(params: {
+  clipPath: string;
+  mimeType: string;
+  durationHint: number;
+  targetLanguage: string;
+  recapTone: string;
+  narrationDepth: string;
+  maxGapPasses: number;
+  includeMetadata: boolean;
+  chunkContext?: {
+    partIndex: number;
+    totalParts: number;
+    globalStartSec: number;
+    globalEndSec: number;
+    totalVideoDuration: number;
+    previousSummary: string;
+    existingCharacters: NormalizedCharacter[];
+  };
+}): Promise<{
+  title: string;
+  shortDescription: string;
+  hashtags: string[];
+  tags: string[];
+  detectedSourceLanguage: string;
+  synopsis: string;
+  videoDurationSeconds: number;
+  characters: NormalizedCharacter[];
+  segments: NormalizedSegment[];
+}> {
+  const {
+    clipPath,
+    mimeType,
+    durationHint,
+    targetLanguage,
+    recapTone,
+    narrationDepth,
+    maxGapPasses,
+    includeMetadata,
+    chunkContext,
+  } = params;
+
+  return withApiKeyFallback(async ({ ai, hasNextKey }) => {
+    let remoteFileName: string | undefined;
+
+    try {
+      const uploaded = await ai.files.upload({
+        file: clipPath,
+        config: { mimeType },
+      });
+
+      if (!uploaded.name) {
+        throw new Error('Failed to register uploaded video with Gemini Files API.');
+      }
+      remoteFileName = uploaded.name;
+
+      let activeFile = uploaded;
+      const pollStart = Date.now();
+      while (activeFile.state === 'PROCESSING') {
+        if (Date.now() - pollStart > 300_000) {
+          throw new Error('Video processing timed out while Gemini prepared the clip.');
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+        activeFile = await ai.files.get({ name: remoteFileName });
+      }
+
+      if (activeFile.state === 'FAILED' || !activeFile.uri) {
+        throw new Error('Gemini could not process this video clip format.');
+      }
+
+      const isDialogueOnly = recapTone === 'dialogue-only';
+      const durationNote =
+        Number.isFinite(durationHint) && durationHint > 0
+          ? `This clip total duration is ${durationHint.toFixed(1)} seconds (use timestamps strictly between 0.0s and ${durationHint.toFixed(1)}s relative to the start of THIS clip).`
+          : 'Analyze the clip continuously from 0.0 seconds through the very final second.';
+
+      const chunkHeader = chunkContext
+        ? [
+            `MOVIE PART CONTEXT: This clip is Part ${chunkContext.partIndex + 1} of ${chunkContext.totalParts}, spanning ${formatHhMmSs(chunkContext.globalStartSec)} to ${formatHhMmSs(chunkContext.globalEndSec)} of a ${formatHhMmSs(chunkContext.totalVideoDuration)} full video.`,
+            chunkContext.previousSummary
+              ? `Story so far before this part: ${chunkContext.previousSummary}`
+              : '',
+            chunkContext.existingCharacters.length > 0
+              ? `Known characters (keep these exact names & genders consistent when they appear): ${chunkContext.existingCharacters.map((c) => `${c.name} (${c.gender})`).join(', ')}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '';
+
+      const metadataRule = includeMetadata
+        ? buildStrictMetadataDirective(targetLanguage)
+        : `Note: Write title & synopsis concisely in ${targetLanguage}.`;
+
+      const prompt = isDialogueOnly
+        ? [
+            `Transcribe and translate ONLY the actual words spoken by people/characters in this video clip from 0.0s until the very end.`,
+            chunkHeader,
+            durationNote,
+            `Target dubbing language: ${targetLanguage}.`,
+            `Directive: ${getToneDirective(recapTone)}`,
+            '',
+            'Strict Pure-Dialogue Dubbing Rules:',
+            '1. ZERO NARRATION / NO STORYTELLING: Do NOT generate ANY "narration" or "Narrator" segments. Do NOT narrate silent visual actions, movements, objects, or scenery. Leave silent scenes completely empty (no segment).',
+            '2. Spoken Speech Only: Create a segment ONLY when a person/character in the video speaks audible dialogue or voice lines.',
+            '3. Character Identification: Every segment MUST have segmentType "dialogue", a consistent speakerName (e.g. "Man 1", "Woman 1", or character name), and accurate speakerGender ("Male" or "Female").',
+            `4. Exact Audio-Visual Speech Sync: Anchor startTime and endTime to the exact second the speaker starts and stops talking inside THIS clip (0.0s to ${durationHint > 0 ? durationHint.toFixed(1) : 'end'}). Translate what they actually say naturally into ${targetLanguage} inside translatedText.`,
+            '5. Context Fields: In originalDialogue, put the exact transcribed speech heard in the video. In sceneVisual, briefly note who is speaking.',
+            '6. Expressive Direction: Provide a specific emotionStyle matching the speaker’s real vocal tone.',
+            `7. ${metadataRule}`,
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : [
+            `Analyze this video exhaustively frame-by-frame and audio-by-audio from 0.0s ALL THE WAY until the very final second of this clip.`,
+            chunkHeader,
+            durationNote,
+            `Target narration & dialogue language: ${targetLanguage}.`,
+            `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
+            '',
+            getDepthDirective(narrationDepth, durationHint),
+            '',
+            'Rules for a clear, well-paced, synchronized timeline script:',
+            '1. Full Start-to-Finish Coverage & Comfortable Pauses: Cover the clip from 0.0s through the final scene (' + (durationHint > 0 ? `${durationHint.toFixed(1)}s` : 'end of clip') + ') with non-overlapping startTime and endTime. Give every scene enough duration for its TTS to finish cleanly BEFORE the pause to the next scene, and leave comfortable silent pauses of 1.5s–4.5s between scenes (strictly <= 6.0s max).',
+            '2. Character Actions & Objects/Items on Screen: In narration segments, clearly describe BOTH what the characters are doing (movement, gaze, facial expression, reaction) AND key objects/items/props visible on screen without overcrowding the spoken sentence.',
+            '3. Narrator Role ("narration"): Use segmentType "narration" for storytelling, action/object description, and smooth transitions before/after dialogue. For ALL "narration" segments, speakerName MUST be "Narrator" and speakerGender MUST be "Male".',
+            `4. Seamless Story Continuity: Write the narration as a smooth, engaging story—NOT robotic bullet labels. Connect beats naturally in ${targetLanguage}.`,
+            '5. Character Dialogue ("dialogue"): Use segmentType "dialogue" when characters speak key on-screen lines with consistent speakerName and accurate speakerGender ("Male" or "Female").',
+            `6. Unhurried Spoken Pacing & A/V Sync: Anchor startTime and endTime to the visual beat inside [0.0s, ${durationHint > 0 ? `${durationHint.toFixed(1)}s` : 'end'}]. Keep translatedText concise (~1.6–1.9 words/sec or equivalent relaxed spoken length in ${targetLanguage}) with ~20% timing margin inside (endTime - startTime).`,
+            '7. Rich Visual & Source Context: In sceneVisual, list the characters, actions, objects/props, and setting. In originalDialogue, transcribe or summarize the spoken foreign-language audio (or "[Visual Action — silent beat]" if silent).',
+            '8. Expressive Direction: Provide a specific emotionStyle to guide Text-to-Speech delivery.',
+            `9. ${metadataRule}`,
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+      const response = await withModelFallback(
+        ANALYSIS_MODELS,
+        (model) =>
+          ai.models.generateContent({
+            model,
+            contents: [
+              createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
+              { text: prompt },
+            ],
+            config: {
+              systemInstruction: isDialogueOnly
+                ? `You are an expert audiovisual speech translator and multi-speaker dubbing director. Output ONLY spoken dialogue segments (segmentType: "dialogue") translating real human/character speech into ${targetLanguage}. Write all metadata strictly in ${targetLanguage}. Output strictly valid JSON matching the requested schema.`
+                : `You are an expert film recap storyteller, multimodal video analyst, and dubbing director. Narrate and write all metadata (title, synopsis, shortDescription, hashtags, tags) strictly in ${targetLanguage}. Output strictly valid JSON matching the requested schema.`,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  title: {
+                    type: Type.STRING,
+                    description: `Catchy, high-CTR movie/recap hook title written strictly in ${targetLanguage}.`,
+                  },
+                  shortDescription: {
+                    type: Type.STRING,
+                    description: `Engaging 2-4 sentence social/YouTube short description written strictly in ${targetLanguage}.`,
+                  },
+                  hashtags: {
+                    type: Type.ARRAY,
+                    description: `10-14 hashtags starting with # written strictly in ${targetLanguage} (no spaces inside each hashtag).`,
+                    items: { type: Type.STRING },
+                  },
+                  tags: {
+                    type: Type.ARRAY,
+                    description: `12-18 popular searchable SEO keyword tags (without #) written strictly in ${targetLanguage}.`,
+                    items: { type: Type.STRING },
+                  },
+                  detectedSourceLanguage: {
+                    type: Type.STRING,
+                    description: 'Primary spoken or visual language detected in the source video.',
+                  },
+                  synopsis: {
+                    type: Type.STRING,
+                    description: `Concise 1-2 sentence summary in ${targetLanguage}.`,
+                  },
+                  videoDurationSeconds: {
+                    type: Type.NUMBER,
+                    description: 'Estimated total clip duration in seconds.',
+                  },
+                  characters: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        name: { type: Type.STRING },
+                        gender: { type: Type.STRING },
+                        description: { type: Type.STRING },
+                      },
+                      required: ['name', 'gender', 'description'],
+                    },
+                  },
+                  segments: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        startTime: { type: Type.NUMBER },
+                        endTime: { type: Type.NUMBER },
+                        segmentType: { type: Type.STRING },
+                        speakerName: { type: Type.STRING },
+                        speakerGender: { type: Type.STRING },
+                        sceneVisual: { type: Type.STRING },
+                        originalDialogue: { type: Type.STRING },
+                        translatedText: { type: Type.STRING },
+                        emotionStyle: { type: Type.STRING },
+                      },
+                      required: [
+                        'startTime',
+                        'endTime',
+                        'segmentType',
+                        'speakerName',
+                        'speakerGender',
+                        'sceneVisual',
+                        'originalDialogue',
+                        'translatedText',
+                        'emotionStyle',
+                      ],
+                    },
+                  },
+                },
+                required: [
+                  'title',
+                  'shortDescription',
+                  'hashtags',
+                  'tags',
+                  'detectedSourceLanguage',
+                  'synopsis',
+                  'videoDurationSeconds',
+                  'characters',
+                  'segments',
+                ],
+              },
+            },
+          }),
+        hasNextKey
+      );
+
+      const rawText = (response.text ?? '{}').trim();
+      const parsed = JSON.parse(rawText);
+
+      const effectiveDuration =
+        durationHint > 0 ? durationHint : Number(parsed.videoDurationSeconds || 0);
+      const rawChars: unknown[] = Array.isArray(parsed.characters) ? parsed.characters : [];
+      const collectedSegments: unknown[] = Array.isArray(parsed.segments) ? [...parsed.segments] : [];
+
+      let normalized = normalizeCharactersAndSegments(
+        rawChars,
+        collectedSegments,
+        effectiveDuration,
+        chunkContext?.existingCharacters,
+        isDialogueOnly
+      );
+
+      if (!isDialogueOnly && maxGapPasses > 0 && effectiveDuration > 0) {
+        const findLargeGaps = (segs: NormalizedSegment[], totalDur: number) => {
+          const gaps: { from: number; to: number }[] = [];
+          if (segs.length === 0) {
+            if (totalDur > 0) gaps.push({ from: 0, to: totalDur });
+            return gaps;
+          }
+          if (segs[0].startTime > 6.0) {
+            gaps.push({ from: 0, to: segs[0].startTime });
+          }
+          for (let i = 1; i < segs.length; i++) {
+            const gap = segs[i].startTime - segs[i - 1].endTime;
+            if (gap > 6.0) {
+              gaps.push({ from: segs[i - 1].endTime, to: segs[i].startTime });
+            }
+          }
+          const lastEnd = segs[segs.length - 1].endTime;
+          if (totalDur > 0 && totalDur - lastEnd > 5.5) {
+            gaps.push({ from: lastEnd, to: totalDur });
+          }
+          return gaps;
+        };
+
+        for (let pass = 0; pass < maxGapPasses; pass++) {
+          const gaps = findLargeGaps(normalized.segments, effectiveDuration);
+          if (gaps.length === 0) break;
+
+          const gapSummary = gaps
+            .slice(0, 14)
+            .map((g) => `${g.from.toFixed(2)}s to ${g.to.toFixed(2)}s`)
+            .join(', ');
+          const lastSeg = normalized.segments[normalized.segments.length - 1];
+
+          const continuationPrompt = [
+            `The clip timeline currently has un-narrated gaps exceeding the 6-second scene-to-scene delay limit or stopped before the end (${effectiveDuration.toFixed(2)}s).`,
+            `Analyze and narrate specifically these missing time windows: ${gapSummary}.`,
+            `Target narration & dialogue language: ${targetLanguage}.`,
+            `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
+            lastSeg
+              ? `Keep the storytelling style and continuity consistent with existing beats (e.g. "${lastSeg.translatedText}").`
+              : '',
+            'Rules:',
+            '1. Generate chronological, non-overlapping scenes inside the missing windows above so that NO gap/delay exceeds 6.0 seconds, while keeping comfortable 1.5s–4.5s silent pauses between scenes.',
+            '2. Give each scene enough duration so its TTS finishes calmly and completely before any inter-scene delay.',
+            '3. Keep segmentType "narration" strictly speakerName "Narrator" (Male) and use "dialogue" for spoken character lines.',
+            `4. Keep translatedText concise (~1.6–1.9 words/sec or equivalent relaxed spoken length in ${targetLanguage}).`,
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+          const contResponse = await withModelFallback(
+            ANALYSIS_MODELS,
+            (model) =>
+              ai.models.generateContent({
+                model,
+                contents: [
+                  createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
+                  { text: continuationPrompt },
+                ],
+                config: {
+                  systemInstruction: `You are an expert film recap storyteller and multimodal video analyst. Continue the synchronized timeline in ${targetLanguage}. Output strictly valid JSON matching the schema.`,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      characters: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            name: { type: Type.STRING },
+                            gender: { type: Type.STRING },
+                            description: { type: Type.STRING },
+                          },
+                          required: ['name', 'gender', 'description'],
+                        },
+                      },
+                      segments: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            startTime: { type: Type.NUMBER },
+                            endTime: { type: Type.NUMBER },
+                            segmentType: { type: Type.STRING },
+                            speakerName: { type: Type.STRING },
+                            speakerGender: { type: Type.STRING },
+                            sceneVisual: { type: Type.STRING },
+                            originalDialogue: { type: Type.STRING },
+                            translatedText: { type: Type.STRING },
+                            emotionStyle: { type: Type.STRING },
+                          },
+                          required: [
+                            'startTime',
+                            'endTime',
+                            'segmentType',
+                            'speakerName',
+                            'speakerGender',
+                            'sceneVisual',
+                            'originalDialogue',
+                            'translatedText',
+                            'emotionStyle',
+                          ],
+                        },
+                      },
+                    },
+                    required: ['segments'],
+                  },
+                },
+              }),
+            hasNextKey
+          );
+
+          const contParsed = JSON.parse((contResponse.text ?? '{}').trim());
+          const contChars = Array.isArray(contParsed.characters) ? contParsed.characters : [];
+          const contSegs = Array.isArray(contParsed.segments) ? contParsed.segments : [];
+          if (contSegs.length === 0) break;
+
+          rawChars.push(...contChars);
+          collectedSegments.push(...contSegs);
+          normalized = normalizeCharactersAndSegments(
+            rawChars,
+            collectedSegments,
+            effectiveDuration,
+            chunkContext?.existingCharacters,
+            false
+          );
+        }
+      }
+
+      return {
+        title: String(parsed.title || 'Untitled Video Recap'),
+        shortDescription: String(parsed.shortDescription || parsed.synopsis || ''),
+        hashtags: normalizeHashtags(parsed.hashtags),
+        tags: normalizeTags(parsed.tags),
+        detectedSourceLanguage: String(parsed.detectedSourceLanguage || 'Foreign Language'),
+        synopsis: String(parsed.synopsis || ''),
+        videoDurationSeconds: effectiveDuration,
+        characters: normalized.characters,
+        segments: normalized.segments,
+      };
+    } finally {
+      if (remoteFileName) {
+        try {
+          await ai.files.delete({ name: remoteFileName });
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    }
+  });
+}
+
+async function runAnalysisJob(
+  jobId: string,
+  videoRec: UploadedVideoRecord,
+  options: {
+    targetLanguage: string;
+    recapTone: string;
+    narrationDepth: string;
+    durationHint: number;
+  }
+): Promise<void> {
+  const job = analysisJobs.get(jobId);
+  if (!job) return;
+
+  try {
+    job.status = 'running';
+    job.progressPct = 3;
+    job.statusMessage = 'Inspecting video stream and duration...';
+
+    const ffmpegBin = resolveFfmpegBinary();
+    const probe =
+      videoRec.durationSeconds > 0
+        ? {
+            durationSeconds: videoRec.durationSeconds,
+            width: videoRec.width,
+            height: videoRec.height,
+            hasAudio: videoRec.hasAudio,
+          }
+        : await probeMediaFile(ffmpegBin, videoRec.filePath);
+
+    const totalDuration =
+      probe.durationSeconds > 0 ? probe.durationSeconds : Math.max(0, options.durationHint);
+
+    // Single-pass direct upload for <= 12 minutes & <= 180 MB; chunked 10-min timeline for > 12 min (supports 2h+)
+    const shouldChunk = totalDuration > 720 || videoRec.totalSize > 180 * 1024 * 1024;
+
+    if (!shouldChunk) {
+      job.progressPct = 20;
+      job.statusMessage = 'Uploading video to Gemini multimodal analyzer...';
+      const result = await analyzeClipWithGemini({
+        clipPath: videoRec.filePath,
+        mimeType: videoRec.mimeType,
+        durationHint: totalDuration,
+        targetLanguage: options.targetLanguage,
+        recapTone: options.recapTone,
+        narrationDepth: options.narrationDepth,
+        maxGapPasses: 2,
+        includeMetadata: true,
+      });
+
+      job.status = 'completed';
+      job.progressPct = 100;
+      job.segmentsCount = result.segments.length;
+      job.statusMessage = 'Analysis complete.';
+      job.result = {
+        ...result,
+        serverVideoId: videoRec.id,
+      };
+      return;
+    }
+
+    // Long movie (> 12 min, 34m, 2h+): split into 10-minute (600s) lightweight chunks sequentially
+    const chunkSeconds = 600;
+    const effectiveTotal = totalDuration > 0 ? totalDuration : 600;
+    const totalChunks = Math.max(1, Math.ceil(effectiveTotal / chunkSeconds));
+    const isDialogueOnly = options.recapTone === 'dialogue-only';
+
+    let mergedCharacters: NormalizedCharacter[] = [];
+    const allSegments: NormalizedSegment[] = [];
+    let detectedSourceLanguage = 'Foreign Language';
+    const partSynopses: string[] = [];
+
+    for (let i = 0; i < totalChunks; i++) {
+      const chunkStart = i * chunkSeconds;
+      const chunkEnd = Math.min(effectiveTotal, (i + 1) * chunkSeconds);
+      const chunkDur = Math.max(1, chunkEnd - chunkStart);
+      const chunkPath = path.join(UPLOAD_DIR, `chunk-${jobId}-${i}.mp4`);
+
+      job.progressPct = Math.max(5, Math.min(88, Math.round((i / totalChunks) * 85) + 5));
+      job.statusMessage = `Preparing part ${i + 1}/${totalChunks} (${formatHhMmSs(chunkStart)} – ${formatHhMmSs(chunkEnd)})...`;
+
+      try {
+        await extractAnalysisChunk(
+          ffmpegBin,
+          videoRec.filePath,
+          chunkStart,
+          chunkDur,
+          probe.hasAudio,
+          chunkPath
+        );
+
+        job.statusMessage = `Analyzing part ${i + 1}/${totalChunks} (${formatHhMmSs(chunkStart)} – ${formatHhMmSs(chunkEnd)})...`;
+
+        const chunkResult = await analyzeClipWithGemini({
+          clipPath: chunkPath,
+          mimeType: 'video/mp4',
+          durationHint: chunkDur,
+          targetLanguage: options.targetLanguage,
+          recapTone: options.recapTone,
+          narrationDepth: options.narrationDepth,
+          maxGapPasses: isDialogueOnly ? 0 : 1,
+          includeMetadata: false,
+          chunkContext: {
+            partIndex: i,
+            totalParts: totalChunks,
+            globalStartSec: chunkStart,
+            globalEndSec: chunkEnd,
+            totalVideoDuration: effectiveTotal,
+            previousSummary: partSynopses.slice(-2).join(' '),
+            existingCharacters: mergedCharacters,
+          },
+        });
+
+        if (i === 0 && chunkResult.detectedSourceLanguage) {
+          detectedSourceLanguage = chunkResult.detectedSourceLanguage;
+        }
+        if (chunkResult.synopsis) {
+          partSynopses.push(chunkResult.synopsis);
+        }
+
+        // Merge character cast without duplicates
+        const existingNames = new Set(mergedCharacters.map((c) => c.name.toLowerCase()));
+        for (const ch of chunkResult.characters) {
+          if (!existingNames.has(ch.name.toLowerCase())) {
+            existingNames.add(ch.name.toLowerCase());
+            mergedCharacters.push(ch);
+          }
+        }
+
+        // Shift segment timestamps into global movie timeline
+        for (const seg of chunkResult.segments) {
+          const shiftedStart = Number(Math.max(chunkStart, seg.startTime + chunkStart).toFixed(2));
+          const shiftedEnd = Number(
+            Math.min(effectiveTotal, Math.max(shiftedStart + 0.5, seg.endTime + chunkStart)).toFixed(2)
+          );
+          allSegments.push({
+            ...seg,
+            id: `p${i + 1}-${seg.id}`,
+            startTime: shiftedStart,
+            endTime: shiftedEnd,
+          });
+        }
+        job.segmentsCount = allSegments.length;
+      } finally {
+        fs.unlink(chunkPath, () => {});
+      }
+    }
+
+    const finalNormalized = normalizeCharactersAndSegments(
+      [],
+      allSegments,
+      effectiveTotal,
+      mergedCharacters,
+      isDialogueOnly
+    );
+
+    job.progressPct = 92;
+    job.statusMessage = `Generating Movie Title, Short Description, Hashtags & Tags in ${options.targetLanguage}...`;
+
+    const overallSynopsis = partSynopses.slice(0, 3).join(' ');
+    const metadata = await generateMetadataWithGemini({
+      synopsis: overallSynopsis,
+      detectedSourceLanguage,
+      targetLanguage: options.targetLanguage,
+      recapTone: options.recapTone,
+      segments: finalNormalized.segments,
+    });
+
+    job.status = 'completed';
+    job.progressPct = 100;
+    job.segmentsCount = finalNormalized.segments.length;
+    job.statusMessage = 'Full movie analysis complete.';
+    job.result = {
+      title: metadata.title,
+      shortDescription: metadata.shortDescription,
+      hashtags: metadata.hashtags,
+      tags: metadata.tags,
+      detectedSourceLanguage,
+      synopsis: overallSynopsis || metadata.shortDescription,
+      videoDurationSeconds: effectiveTotal,
+      characters: finalNormalized.characters,
+      segments: finalNormalized.segments,
+      serverVideoId: videoRec.id,
+    };
+  } catch (err) {
+    job.status = 'failed';
+    job.error = getErrorMessage(err).message;
+    job.statusMessage = 'Analysis failed.';
+  }
+}
+
+async function runExportJob(
+  jobId: string,
+  videoRec: UploadedVideoRecord | null,
+  options: {
+    format: 'mp4' | 'wav';
+    videoDuration: number;
+    segments: ServerExportSegment[];
+    originalVolume: number;
+    voiceoverVolume: number;
+    subtitleScale: number;
+    fileSlug: string;
+  }
+): Promise<void> {
+  const job = exportJobs.get(jobId);
+  if (!job) return;
+
+  const masterWavPath = path.join(EXPORT_DIR, `${jobId}-voice.wav`);
+  const assPath = path.join(EXPORT_DIR, `${jobId}-subs.ass`);
+  const outputMp4Path = path.join(EXPORT_DIR, `${jobId}-final.mp4`);
+
+  try {
+    job.status = 'running';
+    job.progressPct = 5;
+    job.statusMessage = 'Mixing synchronized voiceover track on server...';
+
+    const totalDur =
+      videoRec && videoRec.durationSeconds > 0
+        ? videoRec.durationSeconds
+        : options.videoDuration;
+
+    await buildServerMasterWavFile(
+      masterWavPath,
+      totalDur,
+      options.segments,
+      TTS_CACHE_DIR,
+      (wavPct) => {
+        if (options.format === 'wav') {
+          job.progressPct = Math.max(5, Math.min(99, wavPct));
+        } else {
+          job.progressPct = Math.max(5, Math.min(25, 5 + Math.round(wavPct * 0.2)));
+        }
+      }
+    );
+
+    if (options.format === 'wav') {
+      job.status = 'completed';
+      job.progressPct = 100;
+      job.statusMessage = 'Master WAV ready.';
+      job.outputPath = masterWavPath;
+      job.downloadName = `${options.fileSlug}-voiceover.wav`;
+      return;
+    }
+
+    if (!videoRec || !fs.existsSync(videoRec.filePath)) {
+      throw new Error('Source video is missing on server for MP4 export.');
+    }
+
+    job.progressPct = 28;
+    job.statusMessage = 'Encoding H.264 MP4 with mixed audio and burned-in subtitles...';
+
+    const ffmpegBin = resolveFfmpegBinary();
+    const { exportWidth, exportHeight } = generateAssSubtitleFile(
+      assPath,
+      videoRec.width,
+      videoRec.height,
+      options.segments,
+      options.subtitleScale
+    );
+
+    await runServerMp4Export({
+      ffmpegBin,
+      sourceVideoPath: videoRec.filePath,
+      masterVoiceWavPath: masterWavPath,
+      assSubtitlePath: assPath,
+      outputMp4Path,
+      exportWidth,
+      exportHeight,
+      totalDurationSeconds: totalDur,
+      hasSourceAudio: videoRec.hasAudio,
+      originalVolume: options.originalVolume,
+      voiceoverVolume: options.voiceoverVolume,
+      onProgress: (encPct) => {
+        job.progressPct = Math.max(28, Math.min(99, 28 + Math.round(encPct * 0.71)));
+      },
+    });
+
+    fs.unlink(masterWavPath, () => {});
+    fs.unlink(assPath, () => {});
+
+    job.status = 'completed';
+    job.progressPct = 100;
+    job.statusMessage = 'Dubbed MP4 ready.';
+    job.outputPath = outputMp4Path;
+    job.downloadName = `${options.fileSlug}-dubbed.mp4`;
+  } catch (err) {
+    fs.unlink(masterWavPath, () => {});
+    fs.unlink(assPath, () => {});
+    fs.unlink(outputMp4Path, () => {});
+    job.status = 'failed';
+    job.error = err instanceof Error ? err.message : String(err);
+    job.statusMessage = 'Export failed.';
+  }
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '50mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // Chunked Video Upload (supports 2+ hour / multi-GB files cleanly)
+  app.post('/api/upload/init', (req, res) => {
+    try {
+      const { filename, mimeType, totalSize } = req.body || {};
+      const sizeNum = Number(totalSize || 0);
+      if (sizeNum > 10 * 1024 * 1024 * 1024) {
+        res.status(400).json({ error: 'Video file exceeds the 10 GB upload limit.' });
+        return;
+      }
+
+      const safeName = typeof filename === 'string' && filename.trim() ? filename.trim() : 'video.mp4';
+      const ext = path.extname(safeName).toLowerCase();
+      const safeExt = EXTENSION_MIME_MAP[ext] ? ext : '.mp4';
+      const resolvedMime =
+        typeof mimeType === 'string' && ALLOWED_VIDEO_MIMES.has(mimeType)
+          ? mimeType
+          : EXTENSION_MIME_MAP[safeExt] || 'video/mp4';
+
+      const id = crypto.randomUUID();
+      const filePath = path.join(UPLOAD_DIR, `${id}${safeExt}`);
+      fs.writeFileSync(filePath, Buffer.alloc(0));
+
+      uploadedVideos.set(id, {
+        id,
+        filePath,
+        filename: safeName,
+        mimeType: resolvedMime,
+        totalSize: sizeNum,
+        uploadedBytes: 0,
+        durationSeconds: 0,
+        width: 1280,
+        height: 720,
+        hasAudio: true,
+        createdAt: Date.now(),
+      });
+
+      res.json({ serverVideoId: id });
+    } catch (err) {
+      const { status, message } = getErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post(
+    '/api/upload/chunk',
+    express.raw({ type: 'application/octet-stream', limit: '24mb' }),
+    async (req, res) => {
+      try {
+        const uploadId = String(req.query.uploadId || '').trim();
+        const rec = uploadedVideos.get(uploadId);
+        if (!rec) {
+          res.status(404).json({ error: 'Upload session not found.' });
+          return;
+        }
+        const chunkBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (chunkBuf.length === 0) {
+          res.status(400).json({ error: 'Empty upload chunk.' });
+          return;
+        }
+        await fs.promises.appendFile(rec.filePath, chunkBuf);
+        rec.uploadedBytes += chunkBuf.length;
+        res.json({ uploadedBytes: rec.uploadedBytes });
+      } catch (err) {
+        const { status, message } = getErrorMessage(err);
+        res.status(status).json({ error: message });
+      }
+    }
+  );
+
+  app.post('/api/upload/complete', async (req, res) => {
+    try {
+      const { serverVideoId } = req.body || {};
+      const rec = uploadedVideos.get(String(serverVideoId || '').trim());
+      if (!rec) {
+        res.status(404).json({ error: 'Uploaded video session not found.' });
+        return;
+      }
+
+      const ffmpegBin = resolveFfmpegBinary();
+      const probe = await probeMediaFile(ffmpegBin, rec.filePath);
+      const stat = fs.statSync(rec.filePath);
+      rec.totalSize = stat.size;
+      rec.durationSeconds = probe.durationSeconds;
+      rec.width = probe.width;
+      rec.height = probe.height;
+      rec.hasAudio = probe.hasAudio;
+
+      res.json({
+        serverVideoId: rec.id,
+        durationSeconds: probe.durationSeconds,
+        width: probe.width,
+        height: probe.height,
+        hasAudio: probe.hasAudio,
+      });
+    } catch (err) {
+      const { status, message } = getErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Background Video Analysis Job (short or 2h+ chunked)
+  app.post('/api/analyze-jobs', (req, res) => {
+    try {
+      const {
+        serverVideoId,
+        targetLanguage,
+        recapTone,
+        narrationDepth,
+        videoDuration,
+      } = req.body || {};
+
+      const rec = uploadedVideos.get(String(serverVideoId || '').trim());
+      if (!rec || !fs.existsSync(rec.filePath)) {
+        res.status(404).json({ error: 'Uploaded video not found on server. Please re-upload.' });
+        return;
+      }
+
+      const jobId = crypto.randomUUID();
+      analysisJobs.set(jobId, {
+        id: jobId,
+        status: 'queued',
+        progressPct: 1,
+        statusMessage: 'Starting video analysis...',
+        segmentsCount: 0,
+        createdAt: Date.now(),
+      });
+
+      const opts = {
+        targetLanguage:
+          typeof targetLanguage === 'string' && targetLanguage.trim()
+            ? targetLanguage.trim().slice(0, 60)
+            : 'English',
+        recapTone:
+          typeof recapTone === 'string' && recapTone.trim()
+            ? recapTone.trim().slice(0, 40)
+            : 'movie-recap',
+        narrationDepth:
+          typeof narrationDepth === 'string' && narrationDepth.trim()
+            ? narrationDepth.trim().slice(0, 30)
+            : 'detailed',
+        durationHint: Number(videoDuration || 0),
+      };
+
+      void runAnalysisJob(jobId, rec, opts);
+      res.json({ jobId });
+    } catch (err) {
+      const { status, message } = getErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get('/api/analyze-jobs/:jobId', (req, res) => {
+    const job = analysisJobs.get(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Analysis job not found.' });
+      return;
+    }
+    res.json(job);
   });
 
   app.post('/api/analyze-video', upload.single('video'), async (req, res) => {
@@ -666,475 +1672,15 @@ async function startServer() {
     const mimeType = resolveMimeType(uploadedFile);
 
     try {
-      const resultPayload = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
-        let remoteFileName: string | undefined;
-
-        try {
-          const uploaded = await ai.files.upload({
-            file: uploadedFile.path,
-            config: { mimeType },
-          });
-
-          if (!uploaded.name) {
-            throw new Error('Failed to register uploaded video with Gemini Files API.');
-          }
-          remoteFileName = uploaded.name;
-
-          // Poll until Gemini finishes processing the video frames and audio track
-          let activeFile = uploaded;
-          const pollStart = Date.now();
-          while (activeFile.state === 'PROCESSING') {
-            if (Date.now() - pollStart > 120_000) {
-              throw new Error('Video processing timed out. Try a shorter clip.');
-            }
-            await new Promise((r) => setTimeout(r, 2000));
-            activeFile = await ai.files.get({ name: remoteFileName });
-          }
-
-          if (activeFile.state === 'FAILED' || !activeFile.uri) {
-            throw new Error('Gemini could not process this video file format.');
-          }
-
-          const isDialogueOnly = recapTone === 'dialogue-only';
-          const durationNote =
-            Number.isFinite(durationHint) && durationHint > 0
-              ? `The video total duration is ${durationHint.toFixed(1)} seconds (0.0s to ${durationHint.toFixed(1)}s).`
-              : 'Analyze the video continuously from 0.0 seconds through the very final second.';
-
-          const prompt = isDialogueOnly
-            ? [
-                `Transcribe and translate ONLY the actual words spoken by people/characters in this video from 0.0s until the very end.`,
-                durationNote,
-                `Target dubbing language: ${targetLanguage}.`,
-                `Directive: ${getToneDirective(recapTone)}`,
-                '',
-                'Strict Pure-Dialogue Dubbing Rules:',
-                '1. ZERO NARRATION / NO STORYTELLING: Do NOT generate ANY "narration" or "Narrator" segments. Do NOT narrate silent visual actions, movements, objects, or scenery. Leave silent scenes completely empty (no segment).',
-                '2. Spoken Speech Only: Create a segment ONLY when a person/character in the video speaks audible dialogue or voice lines.',
-                '3. Character Identification: Every segment MUST have segmentType "dialogue", a consistent speakerName (e.g. "Man 1", "Woman 1", or character name), and accurate speakerGender ("Male" or "Female").',
-                `4. Exact Audio-Visual Speech Sync: Anchor startTime and endTime to the exact second the speaker starts and stops talking. Translate what they actually say naturally into ${targetLanguage} inside translatedText, calibrated to fit (endTime - startTime) cleanly when spoken aloud.`,
-                '5. Context Fields: In originalDialogue, put the exact transcribed speech heard in the video. In sceneVisual, briefly note who is speaking.',
-                '6. Expressive Direction: Provide a specific emotionStyle matching the speaker’s real vocal tone (e.g., "Natural conversational", "Urgent shout", "Soft emotional plea").',
-                `7. Publish & Hook Kit: Also output a catchy movie/video hook title (title) in ${targetLanguage}, a punchy 2-4 sentence social shortDescription explaining the video's main hook and tension without spoiling everything, 10-14 hashtags mixing popular trend tags (e.g. #MovieRecap #MustWatch #FilmDub #ViralVideo) with specific story hook keywords, and 12-18 popular searchable SEO upload tags (without #).`,
-              ].join('\n')
-            : [
-                `Analyze this video exhaustively frame-by-frame and audio-by-audio from 0.0s ALL THE WAY until the very final second.`,
-                durationNote,
-                `Target narration & dialogue language: ${targetLanguage}.`,
-                `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
-                '',
-                getDepthDirective(narrationDepth, durationHint),
-                '',
-                'Rules for a clear, well-paced, synchronized timeline script:',
-                '1. Full Start-to-Finish Coverage & Comfortable Pauses: Cover the video from start through the final scene (' + (durationHint > 0 ? `${durationHint.toFixed(1)}s` : 'end of video') + ') with non-overlapping startTime and endTime. Give every scene enough duration for its TTS to finish cleanly BEFORE the pause to the next scene, and leave comfortable silent pauses of 1.5s–4.5s between scenes (strictly <= 6.0s max).',
-                '2. Character Actions & Objects/Items on Screen: In narration segments, clearly describe BOTH what the characters are doing (movement, gaze, facial expression, reaction) AND key objects/items/props visible on screen (e.g., bags, phones, documents, weapons, vehicles, doors, lighting) without overcrowding the spoken sentence.',
-                '3. Narrator Role ("narration"): Use segmentType "narration" for storytelling, action/object description, and smooth transitions before/after dialogue. For ALL "narration" segments, speakerName MUST be "Narrator" and speakerGender MUST be "Male".',
-                '4. Seamless Story Continuity: Write the narration as a smooth, engaging story—NOT robotic bullet labels. Connect beats naturally in ' + targetLanguage + '.',
-                '5. Character Dialogue ("dialogue"): Use segmentType "dialogue" when characters speak key on-screen lines with consistent speakerName and accurate speakerGender ("Male" or "Female").',
-                '6. Unhurried Spoken Pacing & A/V Sync: Anchor startTime and endTime to the visual beat. Keep translatedText concise (~1.6–1.9 words/sec in English, or equivalent relaxed spoken length in ' + targetLanguage + ') with ~20% timing margin inside (endTime - startTime) so the voiceover speaks calmly, clearly, and stays easy to understand without speeding up.',
-                '7. Rich Visual & Source Context: In sceneVisual, list the characters, actions, objects/props, and setting in detail. In originalDialogue, transcribe or summarize the spoken foreign-language audio (or "[Visual Action — silent beat]" if silent).',
-                '8. Expressive Direction: Provide a specific emotionStyle (e.g., "Suspenseful, steady cinematic narrator", "Urgent whisper", "Shocked confrontation") to guide Text-to-Speech delivery.',
-                `9. Publish & Hook Kit: Output a high-CTR movie/recap hook title (title) in ${targetLanguage}, a compelling 2-4 sentence social shortDescription of this video's hook and premise, 10-14 hashtags combining popular trending recap/movie hashtags (e.g. #MovieRecap #FilmSummary #MustWatch #StoryExplained) with specific plot hook keywords, and 12-18 popular searchable SEO upload tags (plain keyword phrases without #).`,
-              ].join('\n');
-
-          const response = await withModelFallback(
-            ANALYSIS_MODELS,
-            (model) =>
-              ai.models.generateContent({
-                model,
-                contents: [
-                  createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
-                  { text: prompt },
-                ],
-                config: {
-                  systemInstruction: isDialogueOnly
-                    ? 'You are an expert audiovisual speech translator and multi-speaker dubbing director. Output ONLY spoken dialogue segments (segmentType: "dialogue") translating real human/character speech. NEVER output narrator lines or silent visual descriptions. Output strictly valid JSON matching the requested schema.'
-                    : 'You are an expert film recap storyteller, multimodal video analyst, and dubbing director. Your top priority is rich, descriptive, uninterrupted storytelling continuity that matches the full runtime of the acted video without leaving sparse gaps. Output strictly valid JSON matching the requested schema.',
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                      title: {
-                        type: Type.STRING,
-                        description: 'Catchy, high-CTR movie/recap hook title in the target language.',
-                      },
-                      shortDescription: {
-                        type: Type.STRING,
-                        description:
-                          'Engaging 2-4 sentence social/YouTube short description summarizing the video hook, premise, and stakes in the target language.',
-                      },
-                      hashtags: {
-                        type: Type.ARRAY,
-                        description:
-                          '10-14 hashtags starting with # mixing popular trend tags and video-specific hook keywords.',
-                        items: { type: Type.STRING },
-                      },
-                      tags: {
-                        type: Type.ARRAY,
-                        description:
-                          '12-18 popular searchable SEO keyword tags (without #) for YouTube, TikTok, or Reels.',
-                        items: { type: Type.STRING },
-                      },
-                      detectedSourceLanguage: {
-                        type: Type.STRING,
-                        description: 'Primary spoken or visual language detected in the source video.',
-                      },
-                      synopsis: {
-                        type: Type.STRING,
-                        description: 'Concise 1-2 sentence summary in the target language.',
-                      },
-                      videoDurationSeconds: {
-                        type: Type.NUMBER,
-                        description: 'Estimated total video duration in seconds.',
-                      },
-                      characters: {
-                        type: Type.ARRAY,
-                        description: 'Distinct speaking characters detected in dialogue segments.',
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            name: { type: Type.STRING },
-                            gender: {
-                              type: Type.STRING,
-                              description: 'Must be "Male" or "Female".',
-                            },
-                            description: {
-                              type: Type.STRING,
-                              description: 'Brief visual or role description of the character.',
-                            },
-                          },
-                          required: ['name', 'gender', 'description'],
-                        },
-                      },
-                      segments: {
-                        type: Type.ARRAY,
-                        description: 'Chronological timeline of synchronized narration and character dialogue.',
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            startTime: { type: Type.NUMBER },
-                            endTime: { type: Type.NUMBER },
-                            segmentType: {
-                              type: Type.STRING,
-                              description: 'Either "narration" or "dialogue".',
-                            },
-                            speakerName: { type: Type.STRING },
-                            speakerGender: {
-                              type: Type.STRING,
-                              description: 'Must be "Male" for narration; "Male" or "Female" for dialogue.',
-                            },
-                            sceneVisual: {
-                              type: Type.STRING,
-                              description: 'Brief description of the visual action in this timeframe.',
-                            },
-                            originalDialogue: {
-                              type: Type.STRING,
-                              description: 'Original foreign speech heard or "[Visual Action]" if silent.',
-                            },
-                            translatedText: {
-                              type: Type.STRING,
-                              description: 'Translated recap narration or character dialogue in the target language.',
-                            },
-                            emotionStyle: {
-                              type: Type.STRING,
-                              description: 'Voice acting tone and pacing cue for TTS.',
-                            },
-                          },
-                          required: [
-                            'startTime',
-                            'endTime',
-                            'segmentType',
-                            'speakerName',
-                            'speakerGender',
-                            'sceneVisual',
-                            'originalDialogue',
-                            'translatedText',
-                            'emotionStyle',
-                          ],
-                        },
-                      },
-                    },
-                    required: [
-                      'title',
-                      'shortDescription',
-                      'hashtags',
-                      'tags',
-                      'detectedSourceLanguage',
-                      'synopsis',
-                      'videoDurationSeconds',
-                      'characters',
-                      'segments',
-                    ],
-                  },
-                },
-              }),
-            hasNextKey
-          );
-
-          const rawText = (response.text ?? '{}').trim();
-          const parsed = JSON.parse(rawText);
-
-          const effectiveDuration =
-            durationHint > 0 ? durationHint : Number(parsed.videoDurationSeconds || 0);
-          const rawChars: unknown[] = Array.isArray(parsed.characters) ? parsed.characters : [];
-          const collectedSegments: unknown[] = Array.isArray(parsed.segments) ? [...parsed.segments] : [];
-
-          let normalized = normalizeCharactersAndSegments(
-            rawChars,
-            collectedSegments,
-            effectiveDuration,
-            undefined,
-            isDialogueOnly
-          );
-
-          if (isDialogueOnly) {
-            // Only verify once if spoken dialogue continues near the tail without adding narration
-            const lastEnd =
-              normalized.segments.length > 0
-                ? normalized.segments[normalized.segments.length - 1].endTime
-                : 0;
-            if (effectiveDuration > 0 && effectiveDuration - lastEnd > 10.0) {
-              const tailPrompt = [
-                `Check the video audio strictly from ${lastEnd.toFixed(2)}s to ${effectiveDuration.toFixed(2)}s for any remaining spoken human/character dialogue that has not been transcribed yet.`,
-                `Target dubbing language: ${targetLanguage}.`,
-                'Rules:',
-                '1. Output ONLY segmentType "dialogue" for actual spoken words.',
-                '2. NEVER generate narration or silent visual descriptions. If nobody speaks in this window, return an empty segments array [].',
-              ].join('\n');
-
-              const tailResponse = await withModelFallback(
-                ANALYSIS_MODELS,
-                (model) =>
-                  ai.models.generateContent({
-                    model,
-                    contents: [
-                      createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
-                      { text: tailPrompt },
-                    ],
-                    config: {
-                      systemInstruction:
-                        'You are an audiovisual speech translator. Output ONLY spoken dialogue segments after the given timestamp, or [] if silent. Output strictly valid JSON.',
-                      responseMimeType: 'application/json',
-                      responseSchema: {
-                        type: Type.OBJECT,
-                        properties: {
-                          characters: {
-                            type: Type.ARRAY,
-                            items: {
-                              type: Type.OBJECT,
-                              properties: {
-                                name: { type: Type.STRING },
-                                gender: { type: Type.STRING },
-                                description: { type: Type.STRING },
-                              },
-                              required: ['name', 'gender', 'description'],
-                            },
-                          },
-                          segments: {
-                            type: Type.ARRAY,
-                            items: {
-                              type: Type.OBJECT,
-                              properties: {
-                                startTime: { type: Type.NUMBER },
-                                endTime: { type: Type.NUMBER },
-                                segmentType: { type: Type.STRING },
-                                speakerName: { type: Type.STRING },
-                                speakerGender: { type: Type.STRING },
-                                sceneVisual: { type: Type.STRING },
-                                originalDialogue: { type: Type.STRING },
-                                translatedText: { type: Type.STRING },
-                                emotionStyle: { type: Type.STRING },
-                              },
-                              required: [
-                                'startTime',
-                                'endTime',
-                                'segmentType',
-                                'speakerName',
-                                'speakerGender',
-                                'sceneVisual',
-                                'originalDialogue',
-                                'translatedText',
-                                'emotionStyle',
-                              ],
-                            },
-                          },
-                        },
-                        required: ['segments'],
-                      },
-                    },
-                  }),
-                hasNextKey
-              );
-
-              const tailParsed = JSON.parse((tailResponse.text ?? '{}').trim());
-              const tailChars = Array.isArray(tailParsed.characters) ? tailParsed.characters : [];
-              const tailSegs = Array.isArray(tailParsed.segments) ? tailParsed.segments : [];
-              if (tailSegs.length > 0) {
-                rawChars.push(...tailChars);
-                collectedSegments.push(...tailSegs);
-                normalized = normalizeCharactersAndSegments(
-                  rawChars,
-                  collectedSegments,
-                  effectiveDuration,
-                  undefined,
-                  true
-                );
-              }
-            }
-          } else {
-            // Check for un-narrated gaps > 6.0s (start, between scenes, or before end of video) and fill them
-            const findLargeGaps = (segs: NormalizedSegment[], totalDur: number) => {
-              const gaps: { from: number; to: number }[] = [];
-              if (segs.length === 0) {
-                if (totalDur > 0) gaps.push({ from: 0, to: totalDur });
-                return gaps;
-              }
-              if (segs[0].startTime > 6.0) {
-                gaps.push({ from: 0, to: segs[0].startTime });
-              }
-              for (let i = 1; i < segs.length; i++) {
-                const gap = segs[i].startTime - segs[i - 1].endTime;
-                if (gap > 6.0) {
-                  gaps.push({ from: segs[i - 1].endTime, to: segs[i].startTime });
-                }
-              }
-              const lastEnd = segs[segs.length - 1].endTime;
-              if (totalDur > 0 && totalDur - lastEnd > 5.5) {
-                gaps.push({ from: lastEnd, to: totalDur });
-              }
-              return gaps;
-            };
-
-            for (let pass = 0; pass < 2 && effectiveDuration > 0; pass++) {
-              const gaps = findLargeGaps(normalized.segments, effectiveDuration);
-              if (gaps.length === 0) {
-                break;
-              }
-
-              const gapSummary = gaps
-                .map((g) => `${g.from.toFixed(2)}s to ${g.to.toFixed(2)}s`)
-                .join(', ');
-              const lastSeg = normalized.segments[normalized.segments.length - 1];
-
-              const continuationPrompt = [
-                `The timeline currently has un-narrated gaps exceeding the 6-second scene-to-scene delay limit or stopped before the end (${effectiveDuration.toFixed(2)}s).`,
-                `Analyze and narrate specifically these missing time windows: ${gapSummary}.`,
-                `Target narration & dialogue language: ${targetLanguage}.`,
-                `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
-                lastSeg
-                  ? `Keep the storytelling style and continuity consistent with existing beats (e.g. "${lastSeg.translatedText}").`
-                  : '',
-                'Rules:',
-                '1. Generate chronological, non-overlapping scenes inside the missing windows above so that NO gap/delay exceeds 6.0 seconds, while keeping comfortable 1.5s–4.5s silent pauses between scenes.',
-                '2. Give each scene enough duration so its TTS finishes calmly and completely before any inter-scene delay.',
-                '3. Describe key character actions and visible objects/props/setting details clearly and concisely.',
-                '4. Keep segmentType "narration" strictly speakerName "Narrator" (Male) and use "dialogue" for spoken character lines.',
-                `5. Keep translatedText concise (~1.6–1.9 words/sec or equivalent relaxed spoken length in ${targetLanguage}) so the narrator speaks slowly, clearly, and stays easy to understand.`,
-              ]
-                .filter(Boolean)
-                .join('\n');
-
-              const contResponse = await withModelFallback(
-                ANALYSIS_MODELS,
-                (model) =>
-                  ai.models.generateContent({
-                    model,
-                    contents: [
-                      createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
-                      { text: continuationPrompt },
-                    ],
-                    config: {
-                      systemInstruction:
-                        'You are an expert film recap storyteller and multimodal video analyst. Continue the synchronized timeline from the given timestamp until the exact final second of the video. Output strictly valid JSON matching the schema.',
-                      responseMimeType: 'application/json',
-                      responseSchema: {
-                        type: Type.OBJECT,
-                        properties: {
-                          characters: {
-                            type: Type.ARRAY,
-                            items: {
-                              type: Type.OBJECT,
-                              properties: {
-                                name: { type: Type.STRING },
-                                gender: { type: Type.STRING },
-                                description: { type: Type.STRING },
-                              },
-                              required: ['name', 'gender', 'description'],
-                            },
-                          },
-                          segments: {
-                            type: Type.ARRAY,
-                            items: {
-                              type: Type.OBJECT,
-                              properties: {
-                                startTime: { type: Type.NUMBER },
-                                endTime: { type: Type.NUMBER },
-                                segmentType: { type: Type.STRING },
-                                speakerName: { type: Type.STRING },
-                                speakerGender: { type: Type.STRING },
-                                sceneVisual: { type: Type.STRING },
-                                originalDialogue: { type: Type.STRING },
-                                translatedText: { type: Type.STRING },
-                                emotionStyle: { type: Type.STRING },
-                              },
-                              required: [
-                                'startTime',
-                                'endTime',
-                                'segmentType',
-                                'speakerName',
-                                'speakerGender',
-                                'sceneVisual',
-                                'originalDialogue',
-                                'translatedText',
-                                'emotionStyle',
-                              ],
-                            },
-                          },
-                        },
-                        required: ['segments'],
-                      },
-                    },
-                  }),
-                hasNextKey
-              );
-
-              const contParsed = JSON.parse((contResponse.text ?? '{}').trim());
-              const contChars = Array.isArray(contParsed.characters) ? contParsed.characters : [];
-              const contSegs = Array.isArray(contParsed.segments) ? contParsed.segments : [];
-              if (contSegs.length === 0) break;
-
-              rawChars.push(...contChars);
-              collectedSegments.push(...contSegs);
-              normalized = normalizeCharactersAndSegments(
-                rawChars,
-                collectedSegments,
-                effectiveDuration,
-                undefined,
-                false
-              );
-            }
-          }
-
-          return {
-            title: String(parsed.title || 'Untitled Video Recap'),
-            shortDescription: String(parsed.shortDescription || parsed.synopsis || ''),
-            hashtags: normalizeHashtags(parsed.hashtags),
-            tags: normalizeTags(parsed.tags),
-            detectedSourceLanguage: String(parsed.detectedSourceLanguage || 'Foreign Language'),
-            synopsis: String(parsed.synopsis || ''),
-            videoDurationSeconds: effectiveDuration,
-            characters: normalized.characters,
-            segments: normalized.segments,
-          };
-        } finally {
-          if (remoteFileName) {
-            try {
-              await ai.files.delete({ name: remoteFileName });
-            } catch {
-              // Ignore cleanup errors
-            }
-          }
-        }
+      const resultPayload = await analyzeClipWithGemini({
+        clipPath: uploadedFile.path,
+        mimeType,
+        durationHint,
+        targetLanguage,
+        recapTone,
+        narrationDepth,
+        maxGapPasses: 2,
+        includeMetadata: true,
       });
 
       res.json(resultPayload);
@@ -1166,84 +1712,104 @@ async function startServer() {
         return;
       }
 
-      const compactInput = segments.map((s: Record<string, unknown>) => ({
-        id: String(s.id),
-        startTime: Number(s.startTime),
-        endTime: Number(s.endTime),
-        segmentType: String(s.segmentType),
-        speakerName: String(s.speakerName),
-        sceneVisual: String(s.sceneVisual),
-        originalDialogue: String(s.originalDialogue),
-        currentText: String(s.translatedText),
-      }));
-
+      const lang = targetLanguage.trim().slice(0, 60);
       const isDialogueOnlyTranslate = String(recapTone || '') === 'dialogue-only';
-      const prompt = [
-        `Adapt and translate this synchronized video script into natural ${targetLanguage.trim()}.`,
-        `Source language context: ${String(sourceLanguage || 'Foreign Language')}.`,
-        `Tone directive: ${getToneDirective(String(recapTone || 'movie-recap'))}`,
-        ...(isDialogueOnlyTranslate
-          ? []
-          : [`Depth directive: ${getDepthDirective(String(narrationDepth || 'detailed'), 0)}`]),
-        `Current title: ${String(title || '')}`,
-        `Current synopsis: ${String(synopsis || '')}`,
-        '',
-        'Rules:',
-        '1. Preserve every segment id exactly.',
-        isDialogueOnlyTranslate
-          ? '2. Translate ONLY the spoken dialogue naturally with authentic emotion and conversational flow. Do NOT add storytelling narration or visual commentary.'
-          : '2. Keep narration clear, natural, and connected from beat to beat without making lines overly wordy.',
-        '3. Keep each translatedText concise (~1.6–1.9 words/sec or equivalent calm spoken length) so it finishes comfortably inside its (endTime - startTime) window without sounding rushed.',
-        `4. Also adapt title, shortDescription (2-4 sentences), hashtags (10-14 #tags mixing popular trends + hook keywords), and tags (12-18 SEO keywords without #) into natural ${targetLanguage.trim()}.`,
-        `Segments JSON:\n${JSON.stringify(compactInput)}`,
-      ].join('\n');
+      const batchSize = 60;
+      const allTranslations: { id: string; translatedText: string; emotionStyle: string }[] = [];
 
-      const parsed = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
-        const response = await withModelFallback(
-          ANALYSIS_MODELS,
-          (model) =>
-            ai.models.generateContent({
-              model,
-              contents: prompt,
-              config: {
-                systemInstruction:
-                  'You are an expert audiovisual translator and movie-recap script adapter. Return strictly JSON matching the schema.',
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    synopsis: { type: Type.STRING },
-                    shortDescription: { type: Type.STRING },
-                    hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-                    translations: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          id: { type: Type.STRING },
-                          translatedText: { type: Type.STRING },
-                          emotionStyle: { type: Type.STRING },
+      for (let i = 0; i < segments.length; i += batchSize) {
+        const batch = segments.slice(i, i + batchSize);
+        const compactInput = batch.map((s: Record<string, unknown>) => ({
+          id: String(s.id),
+          startTime: Number(s.startTime),
+          endTime: Number(s.endTime),
+          segmentType: String(s.segmentType),
+          speakerName: String(s.speakerName),
+          sceneVisual: String(s.sceneVisual),
+          originalDialogue: String(s.originalDialogue),
+          currentText: String(s.translatedText),
+        }));
+
+        const prompt = [
+          `Adapt and translate this synchronized video script batch into natural ${lang}.`,
+          `Source language context: ${String(sourceLanguage || 'Foreign Language')}.`,
+          `Tone directive: ${getToneDirective(String(recapTone || 'movie-recap'))}`,
+          ...(isDialogueOnlyTranslate
+            ? []
+            : [`Depth directive: ${getDepthDirective(String(narrationDepth || 'detailed'), 0)}`]),
+          '',
+          'Rules:',
+          '1. Preserve every segment id exactly.',
+          isDialogueOnlyTranslate
+            ? `2. Translate ONLY the spoken dialogue naturally into ${lang}. Do NOT add storytelling narration or visual commentary.`
+            : `2. Keep narration clear, natural, and connected from beat to beat in ${lang} without making lines overly wordy.`,
+          '3. Keep each translatedText concise (~1.6–1.9 words/sec or equivalent calm spoken length) so it finishes comfortably inside its (endTime - startTime) window.',
+          `Segments JSON:\n${JSON.stringify(compactInput)}`,
+        ].join('\n');
+
+        const parsed = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
+          const response = await withModelFallback(
+            ANALYSIS_MODELS,
+            (model) =>
+              ai.models.generateContent({
+                model,
+                contents: prompt,
+                config: {
+                  systemInstruction: `You are an expert audiovisual translator and movie-recap script adapter writing strictly in ${lang}. Return strictly JSON matching the schema.`,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      translations: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            id: { type: Type.STRING },
+                            translatedText: { type: Type.STRING },
+                            emotionStyle: { type: Type.STRING },
+                          },
+                          required: ['id', 'translatedText', 'emotionStyle'],
                         },
-                        required: ['id', 'translatedText', 'emotionStyle'],
                       },
                     },
+                    required: ['translations'],
                   },
-                  required: ['title', 'synopsis', 'shortDescription', 'hashtags', 'tags', 'translations'],
                 },
-              },
-            }),
-          hasNextKey
-        );
+              }),
+            hasNextKey
+          );
 
-        return JSON.parse((response.text ?? '{}').trim());
+          return JSON.parse((response.text ?? '{}').trim());
+        });
+
+        if (Array.isArray(parsed.translations)) {
+          allTranslations.push(...parsed.translations);
+        }
+      }
+
+      const translatedMap = new Map(allTranslations.map((t) => [t.id, t.translatedText]));
+      const updatedSegmentsForMeta = segments.map((s: Record<string, unknown>) => ({
+        ...s,
+        translatedText: translatedMap.get(String(s.id)) || s.translatedText,
+      }));
+
+      const metadata = await generateMetadataWithGemini({
+        title: String(title || ''),
+        synopsis: String(synopsis || ''),
+        detectedSourceLanguage: String(sourceLanguage || 'Foreign Language'),
+        targetLanguage: lang,
+        recapTone: String(recapTone || 'movie-recap'),
+        segments: updatedSegmentsForMeta,
       });
 
       res.json({
-        ...parsed,
-        hashtags: normalizeHashtags(parsed.hashtags),
-        tags: normalizeTags(parsed.tags),
+        title: metadata.title,
+        synopsis: metadata.shortDescription || String(synopsis || ''),
+        shortDescription: metadata.shortDescription,
+        hashtags: metadata.hashtags,
+        tags: metadata.tags,
+        translations: allTranslations,
       });
     } catch (err) {
       const { status, message } = getErrorMessage(err);
@@ -1273,75 +1839,17 @@ async function startServer() {
           ? targetLanguage.trim().slice(0, 60)
           : 'English';
 
-      const compactContext = segmentList
-        .slice(0, 65)
-        .map((s: Record<string, unknown>) => ({
-          time: `${Number(s.startTime || 0).toFixed(1)}s`,
-          type: String(s.segmentType || ''),
-          speaker: String(s.speakerName || ''),
-          visual: String(s.sceneVisual || '').slice(0, 140),
-          line: String(s.translatedText || s.originalDialogue || '').slice(0, 180),
-        }));
-
-      const prompt = [
-        `Based on this analyzed video script and visual breakdown, create high-performing publishing metadata in ${lang}.`,
-        `Source language context: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
-        `Video format/tone: ${String(recapTone || 'movie-recap')}.`,
-        title ? `Current working title: ${String(title)}` : '',
-        synopsis ? `Current synopsis: ${String(synopsis)}` : '',
-        '',
-        'Generate all 4 items strictly tailored to this exact video analysis:',
-        `1. title: A catchy, high-CTR movie/video hook title in ${lang} (curiosity gap, emotional stakes, no clickbait lies).`,
-        `2. shortDescription: A punchy 2-4 sentence description in ${lang} summarizing the core story hook, character conflict, and why viewers should watch until the end.`,
-        '3. hashtags: 10-14 hashtags starting with # mixing popular high-reach trends (e.g. #MovieRecap #FilmSummary #StoryExplained #MustWatch #ViralReels) AND specific plot/genre/hook keywords from this video.',
-        '4. tags: 12-18 popular searchable upload keyword tags (plain words/phrases WITHOUT #) covering movie genre, story theme, recap/dub keywords, and specific plot hooks.',
-        '',
-        `Video Script & Visual Context JSON:\n${JSON.stringify(compactContext)}`,
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const parsed = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
-        const response = await withModelFallback(
-          ANALYSIS_MODELS,
-          (model) =>
-            ai.models.generateContent({
-              model,
-              contents: prompt,
-              config: {
-                systemInstruction:
-                  'You are a viral film-recap & video SEO strategist. Return strictly valid JSON matching the schema.',
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    shortDescription: { type: Type.STRING },
-                    hashtags: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
-                    },
-                    tags: {
-                      type: Type.ARRAY,
-                      items: { type: Type.STRING },
-                    },
-                  },
-                  required: ['title', 'shortDescription', 'hashtags', 'tags'],
-                },
-              },
-            }),
-          hasNextKey
-        );
-
-        return JSON.parse((response.text ?? '{}').trim());
+      const metadata = await generateMetadataWithGemini({
+        title: typeof title === 'string' ? title : '',
+        synopsis: typeof synopsis === 'string' ? synopsis : '',
+        detectedSourceLanguage:
+          typeof detectedSourceLanguage === 'string' ? detectedSourceLanguage : 'Foreign Language',
+        targetLanguage: lang,
+        recapTone: typeof recapTone === 'string' ? recapTone : 'movie-recap',
+        segments: segmentList,
       });
 
-      res.json({
-        title: String(parsed.title || title || 'Untitled Video Recap').trim(),
-        shortDescription: String(parsed.shortDescription || synopsis || '').trim(),
-        hashtags: normalizeHashtags(parsed.hashtags),
-        tags: normalizeTags(parsed.tags),
-      });
+      res.json(metadata);
     } catch (err) {
       const { status, message } = getErrorMessage(err);
       res.status(status).json({ error: message });
@@ -1395,111 +1903,131 @@ async function startServer() {
         }));
 
       const isDialogueOnlyEnrich = tone === 'dialogue-only';
-      const prompt = isDialogueOnlyEnrich
-        ? [
-            `Refine and polish the spoken character dialogue translations in ${lang} so they sound natural, emotional, and lip-sync timed WITHOUT adding any narration.`,
-            durationLimit > 0 ? `Total video duration: ${durationLimit.toFixed(1)} seconds.` : '',
-            `Source language: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
-            `Tone directive: ${getToneDirective(tone)}`,
-            `Title: ${String(title || '')}`,
-            `Synopsis: ${String(synopsis || '')}`,
-            '',
-            'Your task:',
-            '1. Keep strictly ONLY "dialogue" segments with their accurate speakerName, speakerGender, and timestamps.',
-            '2. Improve translatedText so every spoken line sounds natural in ' + lang + ' and fits comfortably within (endTime - startTime).',
-            '3. NEVER add "narration" or "Narrator" segments or describe silent visual actions.',
-            `Existing Script JSON:\n${JSON.stringify(compactInput)}`,
-          ]
-            .filter(Boolean)
-            .join('\n')
-        : [
-            `Refine and connect this movie-recap script in ${lang} through the final scene while maintaining calm spoken pacing and comfortable silent pauses (1.5s–4.5s) like Balanced Recap.`,
-            durationLimit > 0 ? `Total video duration: ${durationLimit.toFixed(1)} seconds.` : '',
-            `Source language: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
-            `Tone directive: ${getToneDirective(tone)}`,
-            getDepthDirective(depth, durationLimit),
-            `Title: ${String(title || '')}`,
-            `Synopsis: ${String(synopsis || '')}`,
-            '',
-            'Your task:',
-            '1. Polish narration lines so they clearly describe character actions/expressions and key visible objects/props with smooth story connections, while keeping wording concise enough to speak calmly and clearly (~1.6–1.9 words/sec).',
-            `2. Fill ONLY overly large dead gaps (>= 4.8s) or an un-narrated tail (> 5.5s before ${durationLimit > 0 ? `${durationLimit.toFixed(1)}s` : 'end'})—do NOT remove normal 1.5s–4.5s silent breathing pauses between scenes.`,
-            '3. Keep all existing "dialogue" segments accurate to their speakerName, speakerGender, and exact timestamp.',
-            `4. Give each scene enough duration (endTime - startTime) for its TTS in ${lang} to finish calmly before the inter-scene pause begins.`,
-            '5. Ensure segments are chronological, non-overlapping, within [0, videoDuration], and scene-to-scene silent pauses stay between 1.5s–4.5s (strictly <= 6.0s).',
-            `Existing Script JSON:\n${JSON.stringify(compactInput)}`,
-          ]
-            .filter(Boolean)
-            .join('\n');
+      const batchSize = 65;
+      const collectedEnriched: unknown[] = [];
+      let latestTitle = String(title || 'Untitled Video Recap');
+      let latestSynopsis = String(synopsis || '');
 
-      const parsed = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
-        const response = await withModelFallback(
-          ANALYSIS_MODELS,
-          (model) =>
-            ai.models.generateContent({
-              model,
-              contents: prompt,
-              config: {
-                systemInstruction:
-                  'You are a master film-recap screenwriter and dubbing editor. Transform sparse or disconnected timeline lines into a lush, cohesive, uninterrupted story with smooth scene-to-scene transitions. Output strictly JSON matching the schema.',
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    title: { type: Type.STRING },
-                    synopsis: { type: Type.STRING },
-                    segments: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          id: { type: Type.STRING },
-                          startTime: { type: Type.NUMBER },
-                          endTime: { type: Type.NUMBER },
-                          segmentType: { type: Type.STRING },
-                          speakerName: { type: Type.STRING },
-                          speakerGender: { type: Type.STRING },
-                          sceneVisual: { type: Type.STRING },
-                          originalDialogue: { type: Type.STRING },
-                          translatedText: { type: Type.STRING },
-                          emotionStyle: { type: Type.STRING },
+      for (let i = 0; i < compactInput.length; i += batchSize) {
+        const batch = compactInput.slice(i, i + batchSize);
+        const batchStart = batch[0]?.startTime ?? 0;
+        const batchEnd =
+          i + batchSize >= compactInput.length && durationLimit > 0
+            ? durationLimit
+            : batch[batch.length - 1]?.endTime ?? durationLimit;
+
+        const prompt = isDialogueOnlyEnrich
+          ? [
+              `Refine and polish the spoken character dialogue translations in ${lang} so they sound natural, emotional, and lip-sync timed WITHOUT adding any narration.`,
+              durationLimit > 0 ? `Total video duration: ${durationLimit.toFixed(1)} seconds (this batch window: ${batchStart.toFixed(1)}s–${batchEnd.toFixed(1)}s).` : '',
+              `Source language: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
+              `Tone directive: ${getToneDirective(tone)}`,
+              `Title: ${latestTitle}`,
+              `Synopsis: ${latestSynopsis}`,
+              '',
+              'Your task:',
+              '1. Keep strictly ONLY "dialogue" segments with their accurate speakerName, speakerGender, and timestamps.',
+              '2. Improve translatedText so every spoken line sounds natural in ' + lang + ' and fits comfortably within (endTime - startTime).',
+              '3. NEVER add "narration" or "Narrator" segments or describe silent visual actions.',
+              `Existing Script Batch JSON:\n${JSON.stringify(batch)}`,
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : [
+              `Refine and connect this movie-recap script batch in ${lang} while maintaining calm spoken pacing and comfortable silent pauses (1.5s–4.5s) like Balanced Recap.`,
+              durationLimit > 0 ? `Total video duration: ${durationLimit.toFixed(1)} seconds (this batch window: ${batchStart.toFixed(1)}s–${batchEnd.toFixed(1)}s).` : '',
+              `Source language: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
+              `Tone directive: ${getToneDirective(tone)}`,
+              getDepthDirective(depth, Math.max(0, batchEnd - batchStart)),
+              `Title: ${latestTitle}`,
+              `Synopsis: ${latestSynopsis}`,
+              '',
+              'Your task:',
+              '1. Polish narration lines so they clearly describe character actions/expressions and key visible objects/props with smooth story connections, while keeping wording concise enough to speak calmly and clearly (~1.6–1.9 words/sec).',
+              `2. Fill ONLY overly large dead gaps (>= 4.8s) inside ${batchStart.toFixed(1)}s–${batchEnd.toFixed(1)}s—do NOT remove normal 1.5s–4.5s silent breathing pauses between scenes.`,
+              '3. Keep all existing "dialogue" segments accurate to their speakerName, speakerGender, and exact timestamp.',
+              `4. Give each scene enough duration (endTime - startTime) for its TTS in ${lang} to finish calmly before the inter-scene pause begins.`,
+              '5. Ensure segments are chronological, non-overlapping, within the batch window, and scene-to-scene silent pauses stay between 1.5s–4.5s (strictly <= 6.0s).',
+              `Existing Script Batch JSON:\n${JSON.stringify(batch)}`,
+            ]
+              .filter(Boolean)
+              .join('\n');
+
+        const parsed = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
+          const response = await withModelFallback(
+            ANALYSIS_MODELS,
+            (model) =>
+              ai.models.generateContent({
+                model,
+                contents: prompt,
+                config: {
+                  systemInstruction: `You are a master film-recap screenwriter and dubbing editor writing strictly in ${lang}. Output strictly JSON matching the schema.`,
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      synopsis: { type: Type.STRING },
+                      segments: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            id: { type: Type.STRING },
+                            startTime: { type: Type.NUMBER },
+                            endTime: { type: Type.NUMBER },
+                            segmentType: { type: Type.STRING },
+                            speakerName: { type: Type.STRING },
+                            speakerGender: { type: Type.STRING },
+                            sceneVisual: { type: Type.STRING },
+                            originalDialogue: { type: Type.STRING },
+                            translatedText: { type: Type.STRING },
+                            emotionStyle: { type: Type.STRING },
+                          },
+                          required: [
+                            'startTime',
+                            'endTime',
+                            'segmentType',
+                            'speakerName',
+                            'speakerGender',
+                            'sceneVisual',
+                            'originalDialogue',
+                            'translatedText',
+                            'emotionStyle',
+                          ],
                         },
-                        required: [
-                          'startTime',
-                          'endTime',
-                          'segmentType',
-                          'speakerName',
-                          'speakerGender',
-                          'sceneVisual',
-                          'originalDialogue',
-                          'translatedText',
-                          'emotionStyle',
-                        ],
                       },
                     },
+                    required: ['title', 'synopsis', 'segments'],
                   },
-                  required: ['title', 'synopsis', 'segments'],
                 },
-              },
-            }),
-          hasNextKey
-        );
+              }),
+            hasNextKey
+          );
 
-        return JSON.parse((response.text ?? '{}').trim());
-      });
+          return JSON.parse((response.text ?? '{}').trim());
+        });
 
-      const rawSegments = Array.isArray(parsed.segments) ? parsed.segments : [];
+        if (i === 0) {
+          if (parsed.title) latestTitle = String(parsed.title);
+          if (parsed.synopsis) latestSynopsis = String(parsed.synopsis);
+        }
+        if (Array.isArray(parsed.segments)) {
+          collectedEnriched.push(...parsed.segments);
+        }
+      }
+
       const normalized = normalizeCharactersAndSegments(
         [],
-        rawSegments,
+        collectedEnriched,
         durationLimit,
         Array.isArray(characters) ? characters : undefined,
         isDialogueOnlyEnrich
       );
 
       res.json({
-        title: String(parsed.title || title || 'Untitled Video Recap'),
-        synopsis: String(parsed.synopsis || synopsis || ''),
+        title: latestTitle || String(title || 'Untitled Video Recap'),
+        synopsis: latestSynopsis || String(synopsis || ''),
         characters: normalized.characters,
         segments: normalized.segments,
       });
@@ -1583,19 +2111,143 @@ async function startServer() {
         return audioData;
       });
 
-      const wavBytes = Buffer.from(base64Audio, 'base64').length;
+      const wavBytes = Buffer.from(base64Audio, 'base64');
       // 24kHz mono 16-bit WAV -> 48,000 bytes/sec after 44-byte RIFF header
-      const durationSeconds = Math.max(0.2, Number(((wavBytes - 44) / 48000).toFixed(2)));
+      const durationSeconds = Math.max(0.2, Number(((wavBytes.length - 44) / 48000).toFixed(2)));
+      const serverAudioId = crypto.randomUUID();
+      fs.writeFileSync(path.join(TTS_CACHE_DIR, `${serverAudioId}.wav`), wavBytes);
 
       res.json({
         audioBase64: base64Audio,
         mimeType: 'audio/wav',
         durationSeconds,
+        serverAudioId,
       });
     } catch (err) {
       const { status, message } = getErrorMessage(err);
       res.status(status).json({ error: message });
     }
+  });
+
+  app.post('/api/tts/ensure', (req, res) => {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const missingIds: string[] = [];
+    for (const rawId of ids) {
+      const id = String(rawId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!id) continue;
+      if (!fs.existsSync(path.join(TTS_CACHE_DIR, `${id}.wav`))) {
+        missingIds.push(id);
+      }
+    }
+    res.json({ missingIds });
+  });
+
+  app.post('/api/tts/upload-batch', (req, res) => {
+    try {
+      const clips = Array.isArray(req.body?.clips) ? req.body.clips : [];
+      let saved = 0;
+      for (const clip of clips) {
+        const id = String(clip?.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+        const b64 = String(clip?.audioBase64 || '');
+        if (!id || !b64) continue;
+        fs.writeFileSync(path.join(TTS_CACHE_DIR, `${id}.wav`), Buffer.from(b64, 'base64'));
+        saved++;
+      }
+      res.json({ saved });
+    } catch (err) {
+      const { status, message } = getErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Fast Server-Side Export Jobs (supports 2+ hour MP4 & WAV without browser OOM)
+  app.post('/api/export-jobs', (req, res) => {
+    try {
+      const {
+        serverVideoId,
+        format,
+        videoDuration,
+        segments,
+        originalVolume,
+        voiceoverVolume,
+        subtitleScale,
+        fileSlug,
+      } = req.body || {};
+
+      const exportFmt: 'mp4' | 'wav' = format === 'wav' ? 'wav' : 'mp4';
+      const segs = Array.isArray(segments) ? (segments as ServerExportSegment[]) : [];
+      if (segs.length === 0) {
+        res.status(400).json({ error: 'No script segments provided for export.' });
+        return;
+      }
+
+      let videoRec: UploadedVideoRecord | null = null;
+      if (exportFmt === 'mp4') {
+        videoRec = uploadedVideos.get(String(serverVideoId || '').trim()) || null;
+        if (!videoRec || !fs.existsSync(videoRec.filePath)) {
+          res.status(404).json({ error: 'Source video not found on server for MP4 export.' });
+          return;
+        }
+      }
+
+      const jobId = crypto.randomUUID();
+      exportJobs.set(jobId, {
+        id: jobId,
+        status: 'queued',
+        progressPct: 1,
+        statusMessage: 'Preparing server export...',
+        format: exportFmt,
+        createdAt: Date.now(),
+      });
+
+      const safeSlug =
+        typeof fileSlug === 'string' && fileSlug.trim()
+          ? fileSlug.trim().replace(/[^a-zA-Z0-9_-]+/g, '-')
+          : 'kinodub-recap';
+
+      void runExportJob(jobId, videoRec, {
+        format: exportFmt,
+        videoDuration: Number(videoDuration || 0),
+        segments: segs,
+        originalVolume: Number(originalVolume ?? 0.15),
+        voiceoverVolume: Number(voiceoverVolume ?? 1),
+        subtitleScale: Number(subtitleScale ?? 1),
+        fileSlug: safeSlug,
+      });
+
+      res.json({ jobId });
+    } catch (err) {
+      const { status, message } = getErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get('/api/export-jobs/:jobId', (req, res) => {
+    const job = exportJobs.get(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Export job not found.' });
+      return;
+    }
+    res.json({
+      id: job.id,
+      status: job.status,
+      progressPct: job.progressPct,
+      statusMessage: job.statusMessage,
+      format: job.format,
+      downloadName: job.downloadName,
+      error: job.error,
+    });
+  });
+
+  app.get('/api/export-jobs/:jobId/download', (req, res) => {
+    const job = exportJobs.get(req.params.jobId);
+    if (!job || job.status !== 'completed' || !job.outputPath || !fs.existsSync(job.outputPath)) {
+      res.status(404).json({ error: 'Exported file is not ready or has expired.' });
+      return;
+    }
+    const contentType = job.format === 'wav' ? 'audio/wav' : 'video/mp4';
+    res.setHeader('Content-Type', contentType);
+    res.download(job.outputPath, job.downloadName || `kinodub-export.${job.format}`);
   });
 
   app.post('/api/convert-mp4', uploadExportVideo.single('video'), async (req, res) => {

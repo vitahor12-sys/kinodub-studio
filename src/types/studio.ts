@@ -35,6 +35,7 @@ export interface RecapSegment {
   emotionStyle: string;
   audioBase64?: string;
   audioDuration?: number;
+  serverAudioId?: string;
   isSynthesizing?: boolean;
   synthesisError?: string;
 }
@@ -47,6 +48,7 @@ export interface ProjectAnalysis {
   detectedSourceLanguage: string;
   synopsis: string;
   videoDurationSeconds: number;
+  serverVideoId?: string;
   characters: CharacterCast[];
   segments: RecapSegment[];
 }

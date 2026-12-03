@@ -2,9 +2,13 @@ import { ProjectAnalysis, RecapSegment } from '../types/studio';
 
 export function formatTimecode(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '00:00.0';
-  const mins = Math.floor(seconds / 60);
+  const hrs = Math.floor(seconds / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
   const secs = Math.floor(seconds % 60);
   const tenths = Math.floor((seconds % 1) * 10);
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+  }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
 }
 
@@ -538,4 +542,215 @@ export async function exportDubbedVideoMp4(
   const mp4Blob = await res.blob();
   onProgress(100, 'encode');
   return mp4Blob;
+}
+
+export interface ChunkUploadResult {
+  serverVideoId: string;
+  durationSeconds: number;
+  width: number;
+  height: number;
+  hasAudio: boolean;
+}
+
+export async function uploadVideoInChunks(
+  file: File,
+  onProgress: (percent: number) => void,
+  signal?: AbortSignal
+): Promise<ChunkUploadResult> {
+  const initRes = await fetch('/api/upload/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      filename: file.name,
+      mimeType: file.type,
+      totalSize: file.size,
+    }),
+    signal,
+  });
+  const initData = await initRes.json();
+  if (!initRes.ok || !initData.serverVideoId) {
+    throw new Error(initData.error || 'Failed to initialize video upload.');
+  }
+
+  const serverVideoId = String(initData.serverVideoId);
+  const chunkSize = 10 * 1024 * 1024; // 10 MB per HTTP chunk
+  let offset = 0;
+
+  while (offset < file.size) {
+    if (signal?.aborted) {
+      throw new Error('Upload cancelled.');
+    }
+    const end = Math.min(file.size, offset + chunkSize);
+    const slice = file.slice(offset, end);
+
+    const chunkRes = await fetch(
+      `/api/upload/chunk?uploadId=${encodeURIComponent(serverVideoId)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: slice,
+        signal,
+      }
+    );
+    if (!chunkRes.ok) {
+      let msg = 'Video chunk upload failed.';
+      try {
+        const errBody = await chunkRes.json();
+        if (errBody?.error) msg = errBody.error;
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+
+    offset = end;
+    onProgress(Math.min(99, Math.round((offset / Math.max(1, file.size)) * 100)));
+  }
+
+  const compRes = await fetch('/api/upload/complete', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ serverVideoId }),
+    signal,
+  });
+  const compData = await compRes.json();
+  if (!compRes.ok) {
+    throw new Error(compData.error || 'Failed to finalize uploaded video.');
+  }
+
+  onProgress(100);
+  return compData as ChunkUploadResult;
+}
+
+export async function ensureServerTtsClips(
+  segments: RecapSegment[],
+  signal?: AbortSignal
+): Promise<{ id: string; startTime: number; endTime: number; translatedText: string; serverAudioId?: string }[]> {
+  const voiced = segments.filter((s) => Boolean(s.audioBase64));
+  const idBySegId = new Map<string, string>();
+  const allIds: string[] = [];
+
+  for (const s of voiced) {
+    const clipId = s.serverAudioId || `clip-${s.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    idBySegId.set(s.id, clipId);
+    allIds.push(clipId);
+  }
+
+  if (allIds.length > 0) {
+    const ensureRes = await fetch('/api/tts/ensure', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: allIds }),
+      signal,
+    });
+    const ensureData = await ensureRes.json();
+    const missingSet = new Set<string>(
+      Array.isArray(ensureData?.missingIds) ? ensureData.missingIds : []
+    );
+
+    const missingClips = voiced
+      .filter((s) => missingSet.has(idBySegId.get(s.id) || ''))
+      .map((s) => ({
+        id: idBySegId.get(s.id)!,
+        audioBase64: s.audioBase64!,
+      }));
+
+    for (let i = 0; i < missingClips.length; i += 8) {
+      if (signal?.aborted) throw new Error('Export cancelled.');
+      const batch = missingClips.slice(i, i + 8);
+      const upRes = await fetch('/api/tts/upload-batch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clips: batch }),
+        signal,
+      });
+      if (!upRes.ok) {
+        const d = await upRes.json().catch(() => ({}));
+        throw new Error(d.error || 'Failed to sync voiceover clips to server.');
+      }
+    }
+  }
+
+  return segments.map((s) => ({
+    id: s.id,
+    startTime: s.startTime,
+    endTime: s.endTime,
+    translatedText: s.translatedText,
+    serverAudioId: idBySegId.get(s.id),
+  }));
+}
+
+export async function exportViaServerJob(options: {
+  serverVideoId?: string;
+  format: 'mp4' | 'wav';
+  videoDuration: number;
+  segments: RecapSegment[];
+  originalVolume: number;
+  voiceoverVolume: number;
+  subtitleScale: number;
+  fileSlug: string;
+  onProgress: (percent: number, statusText?: string) => void;
+  signal?: AbortSignal;
+}): Promise<{ downloadUrl: string; filename: string }> {
+  const {
+    serverVideoId,
+    format,
+    videoDuration,
+    segments,
+    originalVolume,
+    voiceoverVolume,
+    subtitleScale,
+    fileSlug,
+    onProgress,
+    signal,
+  } = options;
+
+  onProgress(2, 'Syncing voiceover tracks to server...');
+  const compactSegments = await ensureServerTtsClips(segments, signal);
+
+  const startRes = await fetch('/api/export-jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      serverVideoId,
+      format,
+      videoDuration,
+      segments: compactSegments,
+      originalVolume,
+      voiceoverVolume,
+      subtitleScale,
+      fileSlug,
+    }),
+    signal,
+  });
+  const startData = await startRes.json();
+  if (!startRes.ok || !startData.jobId) {
+    throw new Error(startData.error || 'Failed to start server export.');
+  }
+
+  const jobId = String(startData.jobId);
+
+  while (true) {
+    if (signal?.aborted) {
+      throw new Error('Export cancelled.');
+    }
+    await new Promise((r) => setTimeout(r, 1200));
+    const pollRes = await fetch(`/api/export-jobs/${encodeURIComponent(jobId)}`, { signal });
+    const job = await pollRes.json();
+    if (!pollRes.ok) {
+      throw new Error(job.error || 'Failed to poll export status.');
+    }
+
+    onProgress(Number(job.progressPct || 0), job.statusMessage);
+
+    if (job.status === 'completed') {
+      return {
+        downloadUrl: `/api/export-jobs/${encodeURIComponent(jobId)}/download`,
+        filename: String(job.downloadName || `kinodub-export.${format}`),
+      };
+    }
+    if (job.status === 'failed') {
+      throw new Error(job.error || 'Server export failed.');
+    }
+  }
 }

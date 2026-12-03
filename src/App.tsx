@@ -15,6 +15,7 @@ import {
   RecapTone,
   SpeakerGender,
 } from './types/studio';
+import { uploadVideoInChunks } from './utils/audioMixer';
 
 type StudioTab = 'workspace' | 'voices' | 'export';
 
@@ -25,6 +26,7 @@ export default function App() {
   const [videoFile, setVideoFile] = useState<File | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
   const [videoDuration, setVideoDuration] = useState<number>(0);
+  const [serverVideoId, setServerVideoId] = useState<string | null>(null);
 
   // Studio configuration
   const [targetLanguage, setTargetLanguage] = useState<string>('English');
@@ -45,6 +47,7 @@ export default function App() {
   const [isEnriching, setIsEnriching] = useState<boolean>(false);
   const [isGeneratingMetadata, setIsGeneratingMetadata] = useState<boolean>(false);
   const [analyzeStatus, setAnalyzeStatus] = useState<string>('');
+  const [analyzeProgress, setAnalyzeProgress] = useState<number | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
 
   // Playback & batch TTS state
@@ -54,6 +57,7 @@ export default function App() {
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
 
   const hiddenPickerRef = useRef<HTMLInputElement | null>(null);
+  const batchCancelRef = useRef<boolean>(false);
 
   useEffect(() => {
     return () => {
@@ -67,9 +71,11 @@ export default function App() {
     setVideoFile(file);
     setVideoUrl(nextUrl);
     setVideoDuration(0);
+    setServerVideoId(null);
     setAnalysis(null);
     setAnalyzeError(null);
     setAnalyzeStatus('');
+    setAnalyzeProgress(null);
     setActiveSegmentId(null);
     setActiveTab('workspace');
   };
@@ -78,44 +84,77 @@ export default function App() {
     if (!videoFile) return;
     setIsAnalyzing(true);
     setAnalyzeError(null);
-    setAnalyzeStatus('Uploading video to Gemini multimodal analyzer...');
+    setAnalyzeProgress(0);
 
     try {
-      const formData = new FormData();
-      formData.append('video', videoFile);
-      formData.append('targetLanguage', targetLanguage);
-      formData.append('recapTone', recapTone);
-      formData.append('narrationDepth', narrationDepth);
-      if (videoDuration > 0) {
-        formData.append('videoDuration', String(videoDuration));
+      let activeServerVideoId = serverVideoId;
+      let effectiveDur = videoDuration;
+
+      if (!activeServerVideoId) {
+        setAnalyzeStatus('Uploading video to server...');
+        const uploaded = await uploadVideoInChunks(videoFile, (pct) => {
+          setAnalyzeProgress(Math.round(pct * 0.25));
+          setAnalyzeStatus(`Uploading video to server (${pct}%)...`);
+        });
+        activeServerVideoId = uploaded.serverVideoId;
+        setServerVideoId(activeServerVideoId);
+        if (uploaded.durationSeconds > 0) {
+          effectiveDur = uploaded.durationSeconds;
+          setVideoDuration(uploaded.durationSeconds);
+        }
       }
 
-      const statusTimer = window.setTimeout(() => {
-        setAnalyzeStatus(
-          'Analyzing every scene beat, visual expression, and dialogue to build a continuous story...'
-        );
-      }, 3500);
+      setAnalyzeProgress(26);
+      setAnalyzeStatus('Starting multimodal video analysis...');
 
-      const res = await fetch('/api/analyze-video', {
+      const startRes = await fetch('/api/analyze-jobs', {
         method: 'POST',
-        body: formData,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverVideoId: activeServerVideoId,
+          targetLanguage,
+          recapTone,
+          narrationDepth,
+          videoDuration: effectiveDur,
+        }),
       });
-
-      window.clearTimeout(statusTimer);
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Video analysis failed.');
+      const startData = await startRes.json();
+      if (!startRes.ok || !startData.jobId) {
+        throw new Error(startData.error || 'Unable to start video analysis.');
       }
 
-      setAnalysis(data as ProjectAnalysis);
-      if (!videoDuration && data.videoDurationSeconds > 0) {
-        setVideoDuration(data.videoDurationSeconds);
+      const jobId = String(startData.jobId);
+      while (true) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const pollRes = await fetch(`/api/analyze-jobs/${encodeURIComponent(jobId)}`);
+        const job = await pollRes.json();
+        if (!pollRes.ok) {
+          throw new Error(job.error || 'Lost connection to video analysis job.');
+        }
+
+        const jobPct = Number(job.progressPct || 0);
+        setAnalyzeProgress(25 + Math.round(jobPct * 0.75));
+        const countNote = job.segmentsCount > 0 ? ` · ${job.segmentsCount} scenes ready` : '';
+        setAnalyzeStatus(`${job.statusMessage || 'Analyzing video...'}${countNote}`);
+
+        if (job.status === 'completed' && job.result) {
+          const data = job.result as ProjectAnalysis;
+          setAnalysis(data);
+          if (!effectiveDur && data.videoDurationSeconds > 0) {
+            setVideoDuration(data.videoDurationSeconds);
+          }
+          setAnalyzeStatus('');
+          setAnalyzeProgress(null);
+          break;
+        }
+        if (job.status === 'failed') {
+          throw new Error(job.error || 'Video analysis failed.');
+        }
       }
-      setAnalyzeStatus('');
     } catch (err) {
       setAnalyzeError(err instanceof Error ? err.message : 'Unable to analyze video.');
       setAnalyzeStatus('');
+      setAnalyzeProgress(null);
     } finally {
       setIsAnalyzing(false);
     }
@@ -378,6 +417,7 @@ export default function App() {
                 isSynthesizing: false,
                 audioBase64: data.audioBase64,
                 audioDuration: data.durationSeconds,
+                serverAudioId: data.serverAudioId,
                 synthesisError: undefined,
               }
             : s
@@ -409,16 +449,32 @@ export default function App() {
 
     if (queue.length === 0) return;
 
+    batchCancelRef.current = false;
     setIsBatchSynthesizing(true);
     setBatchProgress({ done: 0, total: queue.length });
 
-    for (let i = 0; i < queue.length; i++) {
-      await synthesizeSegmentById(queue[i].id, analysis);
-      setBatchProgress({ done: i + 1, total: queue.length });
-    }
+    let nextIndex = 0;
+    let completed = 0;
+    const concurrency = Math.min(3, queue.length);
+
+    const worker = async () => {
+      while (!batchCancelRef.current) {
+        const idx = nextIndex++;
+        if (idx >= queue.length) break;
+        await synthesizeSegmentById(queue[idx].id, analysis);
+        completed++;
+        setBatchProgress({ done: completed, total: queue.length });
+      }
+    };
+
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
     setIsBatchSynthesizing(false);
     setBatchProgress(null);
+  };
+
+  const handleStopBatchTts = () => {
+    batchCancelRef.current = true;
   };
 
   const handleNarratorVoiceChange = (voiceId: string) => {
@@ -660,6 +716,7 @@ export default function App() {
                 activeSegmentId={activeSegmentId}
                 isAnalyzing={isAnalyzing}
                 analyzeStatus={analyzeStatus}
+                analyzeProgress={analyzeProgress}
                 analyzeError={analyzeError}
                 hasAnalysis={Boolean(analysis)}
                 originalVolume={originalVolume}
@@ -738,6 +795,7 @@ export default function App() {
                 }}
                 onSynthesizeSegment={(segId) => synthesizeSegmentById(segId)}
                 onSynthesizeAll={handleSynthesizeAll}
+                onStopBatchTts={handleStopBatchTts}
               />
             </div>
           </div>
@@ -757,8 +815,11 @@ export default function App() {
         {activeTab === 'export' && (
           <ExportView
             analysis={analysis}
+            videoFile={videoFile}
             videoUrl={videoUrl}
             videoDuration={videoDuration}
+            serverVideoId={serverVideoId || analysis?.serverVideoId || null}
+            onServerVideoUploaded={setServerVideoId}
             narratorVoice={narratorVoice}
             targetLanguage={targetLanguage}
             originalVolume={originalVolume}
