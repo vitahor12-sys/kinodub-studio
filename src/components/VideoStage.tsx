@@ -22,6 +22,15 @@ interface VideoStageProps {
   segments: RecapSegment[];
   activeSegmentId: string | null;
   isAnalyzing: boolean;
+  isPausing?: boolean;
+  canPause?: boolean;
+  pausedResumeInfo?: {
+    completedParts: number;
+    totalParts: number;
+    nextPart: number;
+    progressPct: number;
+    segmentsCount: number;
+  } | null;
   analyzeStatus: string;
   analyzeProgress?: number | null;
   analyzeError: string | null;
@@ -36,6 +45,8 @@ interface VideoStageProps {
   onRecapToneChange: (tone: RecapTone) => void;
   onNarrationDepthChange: (depth: NarrationDepth) => void;
   onAnalyze: () => void;
+  onAnalyzeFresh?: () => void;
+  onPauseAnalysis?: () => void;
   onRetranslate: () => void;
   isTranslating: boolean;
   onEnrichScript: () => void;
@@ -58,6 +69,9 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   segments,
   activeSegmentId,
   isAnalyzing,
+  isPausing = false,
+  canPause = false,
+  pausedResumeInfo = null,
   analyzeStatus,
   analyzeProgress,
   analyzeError,
@@ -72,6 +86,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   onRecapToneChange,
   onNarrationDepthChange,
   onAnalyze,
+  onAnalyzeFresh,
+  onPauseAnalysis,
   onRetranslate,
   isTranslating,
   onEnrichScript,
@@ -686,17 +702,46 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             onClick={onAnalyze}
             className="inline-flex h-10 items-center gap-2 rounded-md bg-blue-600 px-4 text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
           >
-            <RefreshCw className={`h-4 w-4 ${isAnalyzing ? 'animate-spin' : ''}`} />
+            {pausedResumeInfo && !isAnalyzing ? (
+              <Play className="h-4 w-4" />
+            ) : (
+              <RefreshCw className={`h-4 w-4 ${isAnalyzing ? 'animate-spin' : ''}`} />
+            )}
             {isAnalyzing
               ? 'Analyzing Video...'
-              : hasAnalysis
-                ? 'Re-analyze Full Video'
-                : recapTone === 'dialogue-only'
-                  ? 'Extract & Translate Dialogue'
-                  : 'Analyze Video & Generate Script'}
+              : pausedResumeInfo
+                ? `Continue Analysis (Part ${pausedResumeInfo.nextPart}/${pausedResumeInfo.totalParts} · ${pausedResumeInfo.progressPct}%)`
+                : hasAnalysis
+                  ? 'Re-analyze Full Video'
+                  : recapTone === 'dialogue-only'
+                    ? 'Extract & Translate Dialogue'
+                    : 'Analyze Video & Generate Script'}
           </button>
 
-          {hasAnalysis && (
+          {isAnalyzing && canPause && onPauseAnalysis && (
+            <button
+              type="button"
+              disabled={isPausing}
+              onClick={onPauseAnalysis}
+              className="inline-flex h-10 items-center gap-2 rounded-md border border-amber-500/50 bg-amber-500/10 px-4 text-sm font-medium text-amber-200 transition-colors hover:border-amber-400 hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <Pause className="h-4 w-4" />
+              {isPausing ? 'Pausing...' : 'Pause'}
+            </button>
+          )}
+
+          {!isAnalyzing && pausedResumeInfo && onAnalyzeFresh && (
+            <button
+              type="button"
+              disabled={isTranslating || isEnriching}
+              onClick={onAnalyzeFresh}
+              className="inline-flex h-10 items-center gap-2 rounded-md border border-slate-700 bg-[#0B0F17] px-3.5 text-sm font-medium text-slate-300 transition-colors hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+            >
+              Start Fresh
+            </button>
+          )}
+
+          {hasAnalysis && !pausedResumeInfo && (
             <>
               <button
                 type="button"

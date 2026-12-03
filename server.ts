@@ -718,12 +718,23 @@ interface UploadedVideoRecord {
   createdAt: number;
 }
 
+interface AnalysisResumeInfo {
+  completedParts: number;
+  totalParts: number;
+  nextPart: number;
+  progressPct: number;
+  segmentsCount: number;
+}
+
 interface AnalysisJobRecord {
   id: string;
-  status: 'queued' | 'running' | 'completed' | 'failed';
+  status: 'queued' | 'running' | 'paused' | 'completed' | 'failed';
   progressPct: number;
   statusMessage: string;
   segmentsCount: number;
+  pauseRequested?: boolean;
+  resumeInfo?: AnalysisResumeInfo;
+  partialResult?: unknown;
   result?: unknown;
   error?: string;
   createdAt: number;
@@ -744,6 +755,9 @@ interface ExportJobRecord {
 interface AnalysisCheckpointRecord {
   nextChunkIndex: number;
   totalChunks: number;
+  effectiveTotal: number;
+  isDialogueOnly: boolean;
+  targetLanguage: string;
   mergedCharacters: NormalizedCharacter[];
   allSegments: NormalizedSegment[];
   detectedSourceLanguage: string;
@@ -755,6 +769,93 @@ const uploadedVideos = new Map<string, UploadedVideoRecord>();
 const analysisJobs = new Map<string, AnalysisJobRecord>();
 const exportJobs = new Map<string, ExportJobRecord>();
 const analysisCheckpoints = new Map<string, AnalysisCheckpointRecord>();
+
+function getUploadMetaPath(id: string): string {
+  return path.join(UPLOAD_DIR, `meta-${id}.json`);
+}
+
+function saveUploadedVideoRecord(rec: UploadedVideoRecord): void {
+  uploadedVideos.set(rec.id, rec);
+  try {
+    fs.writeFileSync(getUploadMetaPath(rec.id), JSON.stringify(rec), 'utf8');
+  } catch {
+    // ignore disk metadata write failure
+  }
+}
+
+function getUploadedVideoRecord(id: string): UploadedVideoRecord | null {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return null;
+  const cached = uploadedVideos.get(cleanId);
+  if (cached && fs.existsSync(cached.filePath)) {
+    return cached;
+  }
+  const metaPath = getUploadMetaPath(cleanId);
+  if (fs.existsSync(metaPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as UploadedVideoRecord;
+      if (parsed && parsed.filePath && fs.existsSync(parsed.filePath)) {
+        uploadedVideos.set(cleanId, parsed);
+        return parsed;
+      }
+    } catch {
+      // ignore corrupt meta
+    }
+  }
+  return null;
+}
+
+function buildCheckpointKey(params: {
+  filename: string;
+  totalSize: number;
+  targetLanguage: string;
+  recapTone: string;
+  narrationDepth: string;
+}): string {
+  return `${params.filename}|${params.totalSize}|${params.targetLanguage}|${params.recapTone}|${params.narrationDepth}`;
+}
+
+function getCheckpointDiskPath(key: string): string {
+  const hash = crypto.createHash('sha1').update(key).digest('hex');
+  return path.join(UPLOAD_DIR, `cp-${hash}.json`);
+}
+
+function loadAnalysisCheckpoint(key: string): AnalysisCheckpointRecord | null {
+  const cached = analysisCheckpoints.get(key);
+  if (cached) return cached;
+  const cpPath = getCheckpointDiskPath(key);
+  if (fs.existsSync(cpPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cpPath, 'utf8')) as AnalysisCheckpointRecord;
+      if (parsed && Array.isArray(parsed.allSegments)) {
+        analysisCheckpoints.set(key, parsed);
+        return parsed;
+      }
+    } catch {
+      // ignore corrupt checkpoint
+    }
+  }
+  return null;
+}
+
+function saveAnalysisCheckpoint(key: string, cp: AnalysisCheckpointRecord): void {
+  analysisCheckpoints.set(key, cp);
+  try {
+    fs.writeFileSync(getCheckpointDiskPath(key), JSON.stringify(cp), 'utf8');
+  } catch {
+    // ignore disk checkpoint write failure
+  }
+}
+
+function deleteAnalysisCheckpoint(key: string): void {
+  analysisCheckpoints.delete(key);
+  try {
+    const cpPath = getCheckpointDiskPath(key);
+    if (fs.existsSync(cpPath)) fs.unlinkSync(cpPath);
+  } catch {
+    // ignore cleanup errors
+  }
+}
 
 async function generateMetadataWithGemini(params: {
   title?: string;
@@ -1293,10 +1394,62 @@ async function runAnalysisJob(
     recapTone: string;
     narrationDepth: string;
     durationHint: number;
+    resume?: boolean;
   }
 ): Promise<void> {
   const job = analysisJobs.get(jobId);
   if (!job) return;
+
+  const isDialogueOnly = options.recapTone === 'dialogue-only';
+  const checkpointKey = buildCheckpointKey({
+    filename: videoRec.filename,
+    totalSize: videoRec.totalSize,
+    targetLanguage: options.targetLanguage,
+    recapTone: options.recapTone,
+    narrationDepth: options.narrationDepth,
+  });
+
+  if (options.resume === false) {
+    deleteAnalysisCheckpoint(checkpointKey);
+  }
+
+  let checkpointState: {
+    activeChunkIndex: number;
+    totalChunks: number;
+    effectiveTotal: number;
+    mergedCharacters: NormalizedCharacter[];
+    allSegments: NormalizedSegment[];
+    detectedSourceLanguage: string;
+    partSynopses: string[];
+  } | null = null;
+
+  const buildPartialAnalysis = (
+    effectiveTotal: number,
+    mergedCharacters: NormalizedCharacter[],
+    allSegments: NormalizedSegment[],
+    detectedSourceLanguage: string,
+    partSynopses: string[]
+  ) => {
+    const normalizedPartial = normalizeCharactersAndSegments(
+      [],
+      allSegments,
+      effectiveTotal,
+      mergedCharacters,
+      isDialogueOnly
+    );
+    return {
+      title: videoRec.filename.replace(/\.[^.]+$/, '') || 'Untitled Video',
+      shortDescription: partSynopses[0] || '',
+      hashtags: [],
+      tags: [],
+      detectedSourceLanguage,
+      synopsis: partSynopses.slice(0, 3).join(' '),
+      videoDurationSeconds: effectiveTotal,
+      characters: normalizedPartial.characters,
+      segments: normalizedPartial.segments,
+      serverVideoId: videoRec.id,
+    };
+  };
 
   try {
     job.status = 'running';
@@ -1318,7 +1471,6 @@ async function runAnalysisJob(
       probe.durationSeconds > 0 ? probe.durationSeconds : Math.max(0, options.durationHint);
 
     // Single-pass direct upload for <= 6 minutes & <= 180 MB; 4-5 min chunks for longer videos so dense dialogue never truncates
-    const isDialogueOnly = options.recapTone === 'dialogue-only';
     const shouldChunk = totalDuration > 360 || videoRec.totalSize > 180 * 1024 * 1024;
 
     if (!shouldChunk) {
@@ -1351,26 +1503,86 @@ async function runAnalysisJob(
     const effectiveTotal = totalDuration > 0 ? totalDuration : chunkSeconds;
     const totalChunks = Math.max(1, Math.ceil(effectiveTotal / chunkSeconds));
 
-    const checkpointKey = `${videoRec.id}|${options.targetLanguage}|${options.recapTone}|${options.narrationDepth}`;
-    const savedCp = analysisCheckpoints.get(checkpointKey);
+    if (options.resume === false) {
+      deleteAnalysisCheckpoint(checkpointKey);
+    }
+    const savedCp = options.resume !== false ? loadAnalysisCheckpoint(checkpointKey) : null;
     const canResume =
       Boolean(savedCp) &&
       savedCp!.totalChunks === totalChunks &&
       savedCp!.nextChunkIndex > 0 &&
-      savedCp!.nextChunkIndex < totalChunks;
+      savedCp!.nextChunkIndex <= totalChunks;
 
-    let startChunkIndex = canResume ? savedCp!.nextChunkIndex : 0;
-    let mergedCharacters: NormalizedCharacter[] = canResume ? [...savedCp!.mergedCharacters] : [];
+    const startChunkIndex = canResume ? savedCp!.nextChunkIndex : 0;
+    const mergedCharacters: NormalizedCharacter[] = canResume ? [...savedCp!.mergedCharacters] : [];
     const allSegments: NormalizedSegment[] = canResume ? [...savedCp!.allSegments] : [];
     let detectedSourceLanguage = canResume ? savedCp!.detectedSourceLanguage : 'Foreign Language';
     const partSynopses: string[] = canResume ? [...savedCp!.partSynopses] : [];
+
+    checkpointState = {
+      activeChunkIndex: startChunkIndex,
+      totalChunks,
+      effectiveTotal,
+      mergedCharacters,
+      allSegments,
+      detectedSourceLanguage,
+      partSynopses,
+    };
+
     if (canResume) {
       job.segmentsCount = allSegments.length;
-      job.progressPct = Math.max(5, Math.min(88, Math.round((startChunkIndex / totalChunks) * 85) + 5));
-      job.statusMessage = `Resuming from part ${startChunkIndex + 1}/${totalChunks} (${allSegments.length} scenes restored)...`;
+      job.progressPct = Math.max(5, Math.min(90, Math.round((startChunkIndex / totalChunks) * 85) + 5));
+      job.statusMessage =
+        startChunkIndex >= totalChunks
+          ? `Resuming final metadata step (${allSegments.length} scenes restored)...`
+          : `Resuming from part ${startChunkIndex + 1}/${totalChunks} (${allSegments.length} scenes restored)...`;
     }
 
+    const pauseJobAtIndex = (nextIdx: number, reasonError?: string) => {
+      const pct = Math.max(5, Math.min(90, Math.round((nextIdx / totalChunks) * 85) + 5));
+      saveAnalysisCheckpoint(checkpointKey, {
+        nextChunkIndex: nextIdx,
+        totalChunks,
+        effectiveTotal,
+        isDialogueOnly,
+        targetLanguage: options.targetLanguage,
+        mergedCharacters: [...mergedCharacters],
+        allSegments: [...allSegments],
+        detectedSourceLanguage,
+        partSynopses: [...partSynopses],
+        updatedAt: Date.now(),
+      });
+      job.status = 'paused';
+      job.progressPct = pct;
+      job.segmentsCount = allSegments.length;
+      job.error = reasonError;
+      job.resumeInfo = {
+        completedParts: nextIdx,
+        totalParts: totalChunks,
+        nextPart: Math.min(totalChunks, nextIdx + 1),
+        progressPct: pct,
+        segmentsCount: allSegments.length,
+      };
+      job.partialResult = buildPartialAnalysis(
+        effectiveTotal,
+        mergedCharacters,
+        allSegments,
+        detectedSourceLanguage,
+        partSynopses
+      );
+      job.statusMessage =
+        nextIdx >= totalChunks
+          ? `Paused before final metadata (${allSegments.length} scenes saved). Click Continue to finish.`
+          : `Paused at part ${nextIdx + 1}/${totalChunks} (${allSegments.length} scenes saved). Click Continue to resume.`;
+    };
+
     for (let i = startChunkIndex; i < totalChunks; i++) {
+      checkpointState.activeChunkIndex = i;
+      if (job.pauseRequested) {
+        pauseJobAtIndex(i);
+        return;
+      }
+
       const chunkStart = i * chunkSeconds;
       const chunkEnd = Math.min(effectiveTotal, (i + 1) * chunkSeconds);
       const chunkDur = Math.max(1, chunkEnd - chunkStart);
@@ -1382,6 +1594,11 @@ async function runAnalysisJob(
       try {
         if (i > startChunkIndex) {
           await new Promise((r) => setTimeout(r, 1200));
+        }
+
+        if (job.pauseRequested) {
+          pauseJobAtIndex(i);
+          return;
         }
 
         await extractAnalysisChunk(
@@ -1398,6 +1615,10 @@ async function runAnalysisJob(
 
         let chunkResult!: Awaited<ReturnType<typeof analyzeClipWithGemini>>;
         for (let busyAttempt = 1; busyAttempt <= 4; busyAttempt++) {
+          if (job.pauseRequested) {
+            pauseJobAtIndex(i);
+            return;
+          }
           try {
             chunkResult = await analyzeClipWithGemini({
               clipPath: chunkPath,
@@ -1432,6 +1653,7 @@ async function runAnalysisJob(
 
         if (i === 0 && chunkResult.detectedSourceLanguage) {
           detectedSourceLanguage = chunkResult.detectedSourceLanguage;
+          checkpointState.detectedSourceLanguage = detectedSourceLanguage;
         }
         if (chunkResult.synopsis) {
           partSynopses.push(chunkResult.synopsis);
@@ -1460,23 +1682,30 @@ async function runAnalysisJob(
           });
         }
         job.segmentsCount = allSegments.length;
+        checkpointState.activeChunkIndex = i + 1;
 
-        // Save checkpoint so progress is preserved across temporary disconnects
-        analysisCheckpoints.set(checkpointKey, {
+        // Persist checkpoint to memory and disk after every completed part
+        saveAnalysisCheckpoint(checkpointKey, {
           nextChunkIndex: i + 1,
           totalChunks,
+          effectiveTotal,
+          isDialogueOnly,
+          targetLanguage: options.targetLanguage,
           mergedCharacters: [...mergedCharacters],
           allSegments: [...allSegments],
           detectedSourceLanguage,
           partSynopses: [...partSynopses],
           updatedAt: Date.now(),
         });
+
+        if (job.pauseRequested) {
+          pauseJobAtIndex(i + 1);
+          return;
+        }
       } finally {
         fs.unlink(chunkPath, () => {});
       }
     }
-
-    analysisCheckpoints.delete(checkpointKey);
 
     const finalNormalized = normalizeCharactersAndSegments(
       [],
@@ -1498,6 +1727,8 @@ async function runAnalysisJob(
       segments: finalNormalized.segments,
     });
 
+    deleteAnalysisCheckpoint(checkpointKey);
+
     job.status = 'completed';
     job.progressPct = 100;
     job.segmentsCount = finalNormalized.segments.length;
@@ -1515,8 +1746,49 @@ async function runAnalysisJob(
       serverVideoId: videoRec.id,
     };
   } catch (err) {
+    const errMsg = getErrorMessage(err).message;
+    if (checkpointState && checkpointState.allSegments.length > 0) {
+      const doneIdx = Math.max(0, Math.min(checkpointState.totalChunks, checkpointState.activeChunkIndex));
+      const pct = Math.max(
+        5,
+        Math.min(90, Math.round((doneIdx / checkpointState.totalChunks) * 85) + 5)
+      );
+      saveAnalysisCheckpoint(checkpointKey, {
+        nextChunkIndex: doneIdx,
+        totalChunks: checkpointState.totalChunks,
+        effectiveTotal: checkpointState.effectiveTotal,
+        isDialogueOnly,
+        targetLanguage: options.targetLanguage,
+        mergedCharacters: [...checkpointState.mergedCharacters],
+        allSegments: [...checkpointState.allSegments],
+        detectedSourceLanguage: checkpointState.detectedSourceLanguage,
+        partSynopses: [...checkpointState.partSynopses],
+        updatedAt: Date.now(),
+      });
+      job.status = 'paused';
+      job.progressPct = pct;
+      job.segmentsCount = checkpointState.allSegments.length;
+      job.error = errMsg;
+      job.resumeInfo = {
+        completedParts: doneIdx,
+        totalParts: checkpointState.totalChunks,
+        nextPart: Math.min(checkpointState.totalChunks, doneIdx + 1),
+        progressPct: pct,
+        segmentsCount: checkpointState.allSegments.length,
+      };
+      job.partialResult = buildPartialAnalysis(
+        checkpointState.effectiveTotal,
+        checkpointState.mergedCharacters,
+        checkpointState.allSegments,
+        checkpointState.detectedSourceLanguage,
+        checkpointState.partSynopses
+      );
+      job.statusMessage = `Paused at part ${Math.min(checkpointState.totalChunks, doneIdx + 1)}/${checkpointState.totalChunks} (${checkpointState.allSegments.length} scenes saved). Click Continue to resume.`;
+      return;
+    }
+
     job.status = 'failed';
-    job.error = getErrorMessage(err).message;
+    job.error = errMsg;
     job.statusMessage = 'Analysis failed.';
   }
 }
@@ -1655,7 +1927,7 @@ async function startServer() {
       const filePath = path.join(UPLOAD_DIR, `${id}${safeExt}`);
       fs.writeFileSync(filePath, Buffer.alloc(0));
 
-      uploadedVideos.set(id, {
+      saveUploadedVideoRecord({
         id,
         filePath,
         filename: safeName,
@@ -1682,7 +1954,7 @@ async function startServer() {
     async (req, res) => {
       try {
         const uploadId = String(req.query.uploadId || '').trim();
-        const rec = uploadedVideos.get(uploadId);
+        const rec = getUploadedVideoRecord(uploadId);
         if (!rec) {
           res.status(404).json({ error: 'Upload session not found.' });
           return;
@@ -1705,7 +1977,7 @@ async function startServer() {
   app.post('/api/upload/complete', async (req, res) => {
     try {
       const { serverVideoId } = req.body || {};
-      const rec = uploadedVideos.get(String(serverVideoId || '').trim());
+      const rec = getUploadedVideoRecord(String(serverVideoId || '').trim());
       if (!rec) {
         res.status(404).json({ error: 'Uploaded video session not found.' });
         return;
@@ -1729,6 +2001,7 @@ async function startServer() {
       rec.width = probe.width;
       rec.height = probe.height;
       rec.hasAudio = probe.hasAudio;
+      saveUploadedVideoRecord(rec);
 
       res.json({
         serverVideoId: rec.id,
@@ -1743,6 +2016,59 @@ async function startServer() {
     }
   });
 
+  app.get('/api/analyze-checkpoint', (req, res) => {
+    const filename = String(req.query.filename || '').trim();
+    const totalSize = Number(req.query.totalSize || 0);
+    const targetLanguage = String(req.query.targetLanguage || 'English').trim() || 'English';
+    const recapTone = String(req.query.recapTone || 'movie-recap').trim() || 'movie-recap';
+    const narrationDepth = String(req.query.narrationDepth || 'detailed').trim() || 'detailed';
+    if (!filename || totalSize <= 0) {
+      res.json({ hasCheckpoint: false });
+      return;
+    }
+    const key = buildCheckpointKey({
+      filename,
+      totalSize,
+      targetLanguage,
+      recapTone,
+      narrationDepth,
+    });
+    const cp = loadAnalysisCheckpoint(key);
+    if (!cp || cp.allSegments.length === 0 || cp.nextChunkIndex <= 0) {
+      res.json({ hasCheckpoint: false });
+      return;
+    }
+    const pct = Math.max(5, Math.min(90, Math.round((cp.nextChunkIndex / cp.totalChunks) * 85) + 5));
+    const normalizedPartial = normalizeCharactersAndSegments(
+      [],
+      cp.allSegments,
+      cp.effectiveTotal,
+      cp.mergedCharacters,
+      cp.isDialogueOnly
+    );
+    res.json({
+      hasCheckpoint: true,
+      resumeInfo: {
+        completedParts: cp.nextChunkIndex,
+        totalParts: cp.totalChunks,
+        nextPart: Math.min(cp.totalChunks, cp.nextChunkIndex + 1),
+        progressPct: pct,
+        segmentsCount: normalizedPartial.segments.length,
+      },
+      partialResult: {
+        title: filename.replace(/\.[^.]+$/, '') || 'Untitled Video',
+        shortDescription: cp.partSynopses[0] || '',
+        hashtags: [],
+        tags: [],
+        detectedSourceLanguage: cp.detectedSourceLanguage,
+        synopsis: cp.partSynopses.slice(0, 3).join(' '),
+        videoDurationSeconds: cp.effectiveTotal,
+        characters: normalizedPartial.characters,
+        segments: normalizedPartial.segments,
+      },
+    });
+  });
+
   // Background Video Analysis Job (short or 2h+ chunked)
   app.post('/api/analyze-jobs', (req, res) => {
     try {
@@ -1752,9 +2078,10 @@ async function startServer() {
         recapTone,
         narrationDepth,
         videoDuration,
+        resume,
       } = req.body || {};
 
-      const rec = uploadedVideos.get(String(serverVideoId || '').trim());
+      const rec = getUploadedVideoRecord(String(serverVideoId || '').trim());
       if (!rec || !fs.existsSync(rec.filePath)) {
         res.status(404).json({ error: 'Uploaded video not found on server. Please re-upload.' });
         return;
@@ -1784,6 +2111,7 @@ async function startServer() {
             ? narrationDepth.trim().slice(0, 30)
             : 'detailed',
         durationHint: Number(videoDuration || 0),
+        resume: resume !== false,
       };
 
       void runAnalysisJob(jobId, rec, opts);
@@ -1792,6 +2120,19 @@ async function startServer() {
       const { status, message } = getErrorMessage(err);
       res.status(status).json({ error: message });
     }
+  });
+
+  app.post('/api/analyze-jobs/:jobId/pause', (req, res) => {
+    const job = analysisJobs.get(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Analysis job not found.' });
+      return;
+    }
+    if (job.status === 'running' || job.status === 'queued') {
+      job.pauseRequested = true;
+      job.statusMessage = 'Pausing after current part completes...';
+    }
+    res.json({ ok: true, status: job.status });
   });
 
   app.get('/api/analyze-jobs/:jobId', (req, res) => {
@@ -2338,7 +2679,7 @@ async function startServer() {
 
       let videoRec: UploadedVideoRecord | null = null;
       if (exportFmt === 'mp4') {
-        videoRec = uploadedVideos.get(String(serverVideoId || '').trim()) || null;
+        videoRec = getUploadedVideoRecord(String(serverVideoId || '').trim());
         if (!videoRec || !fs.existsSync(videoRec.filePath)) {
           res.status(404).json({ error: 'Source video not found on server for MP4 export.' });
           return;

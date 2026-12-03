@@ -43,6 +43,15 @@ export default function App() {
   // Analysis & script state
   const [analysis, setAnalysis] = useState<ProjectAnalysis | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const [isPausing, setIsPausing] = useState<boolean>(false);
+  const [activeAnalyzeJobId, setActiveAnalyzeJobId] = useState<string | null>(null);
+  const [pausedResumeInfo, setPausedResumeInfo] = useState<{
+    completedParts: number;
+    totalParts: number;
+    nextPart: number;
+    progressPct: number;
+    segmentsCount: number;
+  } | null>(null);
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
   const [isEnriching, setIsEnriching] = useState<boolean>(false);
   const [isGeneratingMetadata, setIsGeneratingMetadata] = useState<boolean>(false);
@@ -65,6 +74,48 @@ export default function App() {
     };
   }, [videoUrl]);
 
+  useEffect(() => {
+    if (!videoFile || isAnalyzing) return;
+    let cancelled = false;
+
+    const params = new URLSearchParams({
+      filename: videoFile.name,
+      totalSize: String(videoFile.size),
+      targetLanguage,
+      recapTone,
+      narrationDepth,
+    });
+
+    fetch(`/api/analyze-checkpoint?${params.toString()}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        if (data.hasCheckpoint && data.resumeInfo) {
+          setPausedResumeInfo(data.resumeInfo);
+          setAnalyzeProgress(data.resumeInfo.progressPct);
+          setAnalyzeStatus(
+            `Saved progress found: Part ${data.resumeInfo.completedParts}/${data.resumeInfo.totalParts} (${data.resumeInfo.segmentsCount} scenes). Click Continue to resume.`
+          );
+          if (data.partialResult && !analysis) {
+            setAnalysis(data.partialResult as ProjectAnalysis);
+          }
+        } else {
+          setPausedResumeInfo(null);
+          setAnalyzeStatus((prev) =>
+            prev.startsWith('Saved progress found:') || prev.startsWith('Paused') ? '' : prev
+          );
+          setAnalyzeProgress((prev) => (pausedResumeInfo ? null : prev));
+        }
+      })
+      .catch(() => {
+        // ignore checkpoint probe failure
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [videoFile, targetLanguage, recapTone, narrationDepth]);
+
   const handleSelectFile = (file: File) => {
     if (videoUrl) URL.revokeObjectURL(videoUrl);
     const nextUrl = URL.createObjectURL(file);
@@ -73,6 +124,9 @@ export default function App() {
     setVideoDuration(0);
     setServerVideoId(null);
     setAnalysis(null);
+    setPausedResumeInfo(null);
+    setActiveAnalyzeJobId(null);
+    setIsPausing(false);
     setAnalyzeError(null);
     setAnalyzeStatus('');
     setAnalyzeProgress(null);
@@ -80,11 +134,35 @@ export default function App() {
     setActiveTab('workspace');
   };
 
-  const handleAnalyzeVideo = async () => {
+  const handlePauseAnalysis = async () => {
+    if (!activeAnalyzeJobId || isPausing) return;
+    setIsPausing(true);
+    setAnalyzeStatus('Pausing after current part finishes...');
+    try {
+      await fetch(`/api/analyze-jobs/${encodeURIComponent(activeAnalyzeJobId)}/pause`, {
+        method: 'POST',
+      });
+    } catch {
+      // ignore pause request transport failure
+    }
+  };
+
+  const handleAnalyzeVideo = async (resume = true) => {
     if (!videoFile) return;
     setIsAnalyzing(true);
+    setIsPausing(false);
     setAnalyzeError(null);
-    setAnalyzeProgress(0);
+    if (!resume) {
+      if (pausedResumeInfo) {
+        setAnalysis(null);
+      }
+      setPausedResumeInfo(null);
+      setAnalyzeProgress(0);
+    } else if (pausedResumeInfo) {
+      setAnalyzeProgress(pausedResumeInfo.progressPct);
+    } else {
+      setAnalyzeProgress(0);
+    }
 
     try {
       let activeServerVideoId = serverVideoId;
@@ -104,8 +182,11 @@ export default function App() {
         }
       }
 
-      setAnalyzeProgress(26);
-      setAnalyzeStatus('Starting multimodal video analysis...');
+      setAnalyzeStatus(
+        resume && pausedResumeInfo
+          ? `Resuming from Part ${pausedResumeInfo.nextPart}/${pausedResumeInfo.totalParts}...`
+          : 'Starting multimodal video analysis...'
+      );
 
       const startRes = await fetch('/api/analyze-jobs', {
         method: 'POST',
@@ -116,6 +197,7 @@ export default function App() {
           recapTone,
           narrationDepth,
           videoDuration: effectiveDur,
+          resume,
         }),
       });
       const startData = await startRes.json();
@@ -124,6 +206,8 @@ export default function App() {
       }
 
       const jobId = String(startData.jobId);
+      setActiveAnalyzeJobId(jobId);
+
       let consecutivePollErrors = 0;
       while (true) {
         await new Promise((r) => setTimeout(r, 2000));
@@ -149,9 +233,23 @@ export default function App() {
         const countNote = job.segmentsCount > 0 ? ` · ${job.segmentsCount} scenes ready` : '';
         setAnalyzeStatus(`${job.statusMessage || 'Analyzing video...'}${countNote}`);
 
+        if (job.status === 'paused') {
+          if (job.partialResult) {
+            setAnalysis(job.partialResult as ProjectAnalysis);
+          }
+          setPausedResumeInfo(job.resumeInfo || null);
+          setAnalyzeProgress(job.resumeInfo?.progressPct ?? jobPct);
+          setAnalyzeStatus(
+            job.statusMessage || 'Paused — click Continue to resume from your saved progress.'
+          );
+          setAnalyzeError(job.error ? String(job.error) : null);
+          break;
+        }
+
         if (job.status === 'completed' && job.result) {
           const data = job.result as ProjectAnalysis;
           setAnalysis(data);
+          setPausedResumeInfo(null);
           if (!effectiveDur && data.videoDurationSeconds > 0) {
             setVideoDuration(data.videoDurationSeconds);
           }
@@ -169,6 +267,8 @@ export default function App() {
       setAnalyzeProgress(null);
     } finally {
       setIsAnalyzing(false);
+      setIsPausing(false);
+      setActiveAnalyzeJobId(null);
     }
   };
 
@@ -727,6 +827,9 @@ export default function App() {
                 segments={analysis?.segments || []}
                 activeSegmentId={activeSegmentId}
                 isAnalyzing={isAnalyzing}
+                isPausing={isPausing}
+                canPause={Boolean(activeAnalyzeJobId)}
+                pausedResumeInfo={pausedResumeInfo}
                 analyzeStatus={analyzeStatus}
                 analyzeProgress={analyzeProgress}
                 analyzeError={analyzeError}
@@ -740,7 +843,9 @@ export default function App() {
                 onTargetLanguageChange={setTargetLanguage}
                 onRecapToneChange={setRecapTone}
                 onNarrationDepthChange={setNarrationDepth}
-                onAnalyze={handleAnalyzeVideo}
+                onAnalyze={() => void handleAnalyzeVideo(true)}
+                onAnalyzeFresh={() => void handleAnalyzeVideo(false)}
+                onPauseAnalysis={() => void handlePauseAnalysis()}
                 onRetranslate={handleRetranslate}
                 isTranslating={isTranslating}
                 onEnrichScript={handleEnrichScript}
