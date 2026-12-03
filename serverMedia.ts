@@ -12,8 +12,10 @@ import { createGunzip, gunzipSync } from 'node:zlib';
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
 const __dirnameCompat = path.dirname(fileURLToPath(import.meta.url));
+const IS_WIN = process.platform === 'win32';
+const EXE_EXT = IS_WIN ? '.exe' : '';
 const RUNTIME_BIN_DIR = path.join(os.tmpdir(), 'kinodub-bin');
-const RUNTIME_FFMPEG_PATH = path.join(RUNTIME_BIN_DIR, 'ffmpeg');
+const RUNTIME_FFMPEG_PATH = path.join(RUNTIME_BIN_DIR, `ffmpeg${EXE_EXT}`);
 
 export interface MediaProbeInfo {
   durationSeconds: number;
@@ -39,10 +41,12 @@ function isCandidateFile(filePath: string): boolean {
     if (!filePath || !fs.existsSync(filePath)) return false;
     const st = fs.statSync(filePath);
     if (!st.isFile() || st.size < 100_000) return false;
-    try {
-      fs.chmodSync(filePath, 0o755);
-    } catch {
-      // ignore chmod errors on read-only paths
+    if (!IS_WIN) {
+      try {
+        fs.chmodSync(filePath, 0o755);
+      } catch {
+        // ignore chmod errors on read-only paths
+      }
     }
     return true;
   } catch {
@@ -73,27 +77,40 @@ function collectFfmpegCandidates(): string[] {
     // ignore if @ffmpeg-installer/ffmpeg unavailable
   }
 
+  const platArch = `${process.platform}-${process.arch}`;
   try {
-    const linux64 = require('@ffmpeg-installer/linux-x64') as { path?: string } | null;
-    if (linux64?.path) candidates.push(linux64.path);
+    const archPkg = require(`@ffmpeg-installer/${platArch}`) as { path?: string } | null;
+    if (archPkg?.path) candidates.push(archPkg.path);
   } catch {
-    // ignore if @ffmpeg-installer/linux-x64 unavailable
+    // ignore if platform-specific installer package unavailable
   }
 
   const roots = [process.cwd(), __dirnameCompat, path.resolve(__dirnameCompat, '..')];
   for (const root of roots) {
     candidates.push(
-      path.join(root, 'node_modules', 'ffmpeg-static', 'ffmpeg'),
+      path.join(root, 'node_modules', 'ffmpeg-static', `ffmpeg${EXE_EXT}`),
+      path.join(root, 'node_modules', '@ffmpeg-installer', platArch, `ffmpeg${EXE_EXT}`),
+      path.join(root, 'node_modules', '@ffmpeg-installer', 'win32-x64', 'ffmpeg.exe'),
       path.join(root, 'node_modules', '@ffmpeg-installer', 'linux-x64', 'ffmpeg'),
       path.join(root, 'node_modules', '@ffmpeg-installer', 'linux-arm64', 'ffmpeg')
     );
   }
 
-  candidates.push('/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/bin/ffmpeg');
+  if (IS_WIN) {
+    candidates.push(
+      'C:\\ffmpeg\\bin\\ffmpeg.exe',
+      'C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe',
+      ...(process.env.LOCALAPPDATA
+        ? [path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe')]
+        : [])
+    );
+  } else {
+    candidates.push('/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/bin/ffmpeg');
+  }
 
   if (process.env.PATH) {
     for (const dir of process.env.PATH.split(path.delimiter)) {
-      if (dir) candidates.push(path.join(dir, 'ffmpeg'));
+      if (dir) candidates.push(path.join(dir, `ffmpeg${EXE_EXT}`));
     }
   }
 
@@ -102,11 +119,38 @@ function collectFfmpegCandidates(): string[] {
 
 async function verifyRunnableBinary(binPath: string): Promise<boolean> {
   if (!isCandidateFile(binPath)) return false;
-  try {
-    await execFileAsync(binPath, ['-version'], { timeout: 5000, maxBuffer: 512 * 1024 });
-    return true;
-  } catch {
-    return false;
+  for (let attempt = 0; attempt < (IS_WIN ? 3 : 1); attempt++) {
+    try {
+      await execFileAsync(binPath, ['-version'], {
+        timeout: 6000,
+        maxBuffer: 512 * 1024,
+        windowsHide: true,
+      });
+      return true;
+    } catch {
+      if (IS_WIN && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+async function moveFileWithRetry(srcPath: string, destPath: string): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      fs.renameSync(srcPath, destPath);
+      return;
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 4) {
+        await new Promise((r) => setTimeout(r, 250));
+        continue;
+      }
+      throw err;
+    }
   }
 }
 
@@ -137,7 +181,7 @@ function extractTarFile(tarBuffer: Buffer, targetSuffix: string): Buffer | null 
 
 async function downloadRuntimeFfmpeg(): Promise<string> {
   fs.mkdirSync(RUNTIME_BIN_DIR, { recursive: true });
-  const tmpOut = `${RUNTIME_FFMPEG_PATH}.${process.pid}.tmp`;
+  const tmpOut = path.join(RUNTIME_BIN_DIR, `ffmpeg.${process.pid}.tmp${EXE_EXT}`);
   const plat = process.platform;
   const arch = process.arch;
 
@@ -158,10 +202,12 @@ async function downloadRuntimeFfmpeg(): Promise<string> {
       createGunzip(),
       fs.createWriteStream(tmpOut)
     );
-    fs.chmodSync(tmpOut, 0o755);
+    if (!IS_WIN) fs.chmodSync(tmpOut, 0o755);
     if (await verifyRunnableBinary(tmpOut)) {
-      fs.renameSync(tmpOut, RUNTIME_FFMPEG_PATH);
-      return RUNTIME_FFMPEG_PATH;
+      await moveFileWithRetry(tmpOut, RUNTIME_FFMPEG_PATH);
+      if (await verifyRunnableBinary(RUNTIME_FFMPEG_PATH)) {
+        return RUNTIME_FFMPEG_PATH;
+      }
     }
     throw new Error('Downloaded binary failed -version check');
   } catch (err) {
@@ -173,7 +219,7 @@ async function downloadRuntimeFfmpeg(): Promise<string> {
     errors.push(`GitHub (${err instanceof Error ? err.message : String(err)})`);
   }
 
-  // Source 2: npm registry tarball (@ffmpeg-installer/linux-x64 or matching platform-arch)
+  // Source 2: npm registry tarball (@ffmpeg-installer/win32-x64, linux-x64, etc.)
   const pkgSuffix = `${plat}-${arch}`;
   const npmUrl = `https://registry.npmjs.org/@ffmpeg-installer/${pkgSuffix}/-/${pkgSuffix}-4.1.0.tgz`;
   try {
@@ -186,15 +232,17 @@ async function downloadRuntimeFfmpeg(): Promise<string> {
     }
     const tgzBuf = Buffer.from(await res.arrayBuffer());
     const tarBuf = gunzipSync(tgzBuf);
-    const binBuf = extractTarFile(tarBuf, '/ffmpeg');
+    const binBuf = extractTarFile(tarBuf, `/ffmpeg${EXE_EXT}`);
     if (!binBuf) {
-      throw new Error('FFmpeg binary entry missing in npm tarball');
+      throw new Error(`FFmpeg binary entry (/ffmpeg${EXE_EXT}) missing in npm tarball`);
     }
     fs.writeFileSync(tmpOut, binBuf);
-    fs.chmodSync(tmpOut, 0o755);
+    if (!IS_WIN) fs.chmodSync(tmpOut, 0o755);
     if (await verifyRunnableBinary(tmpOut)) {
-      fs.renameSync(tmpOut, RUNTIME_FFMPEG_PATH);
-      return RUNTIME_FFMPEG_PATH;
+      await moveFileWithRetry(tmpOut, RUNTIME_FFMPEG_PATH);
+      if (await verifyRunnableBinary(RUNTIME_FFMPEG_PATH)) {
+        return RUNTIME_FFMPEG_PATH;
+      }
     }
     throw new Error('Extracted npm binary failed -version check');
   } catch (err) {
@@ -213,6 +261,7 @@ export async function ensureFfmpegBinary(): Promise<string> {
   if (verifiedFfmpegPath && isCandidateFile(verifiedFfmpegPath)) {
     return verifiedFfmpegPath;
   }
+  verifiedFfmpegPath = null;
 
   if (!ffmpegInitPromise) {
     ffmpegInitPromise = (async () => {
@@ -251,11 +300,13 @@ export async function probeMediaFile(
   try {
     const res = await execFileAsync(ffmpegBin, ['-hide_banner', '-i', filePath], {
       maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
     });
     stderrText = `${res.stdout || ''}\n${res.stderr || ''}`;
   } catch (err: unknown) {
     const execErr = err as { stderr?: string; stdout?: string; code?: string };
     if (execErr.code === 'ENOENT') {
+      verifiedFfmpegPath = null;
       throw err;
     }
     stderrText = `${execErr.stdout || ''}\n${execErr.stderr || ''}`;
@@ -322,6 +373,7 @@ export async function extractAnalysisChunk(
 
   await execFileAsync(ffmpegBin, args, {
     maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
   });
 }
 
@@ -750,7 +802,7 @@ export async function runServerMp4Export(options: {
   ];
 
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(ffmpegBin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let stderrTail = '';
 
     child.stdout.on('data', (chunk: Buffer) => {
