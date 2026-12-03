@@ -7,7 +7,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import express from 'express';
 import multer from 'multer';
-import { GoogleGenAI, Type, createPartFromUri } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, createPartFromUri } from '@google/genai';
 import {
   buildServerMasterWavFile,
   ensureFfmpegBinary,
@@ -139,8 +139,8 @@ function formatHhMmSs(seconds: number): string {
 const ANALYSIS_MODELS = [
   ...(process.env.GEMINI_ANALYSIS_MODEL ? [process.env.GEMINI_ANALYSIS_MODEL] : []),
   'gemini-4-hydrogen',
-  'gemini-3.1-pro-preview',
   'gemini-3.1-flash-lite',
+  'gemini-3.1-pro-preview',
 ];
 
 function parseGeminiApiKeys(rawValue: string | undefined): string[] {
@@ -237,7 +237,7 @@ function isFallbackEligibleError(err: unknown, hasNextKey = false): boolean {
 
 async function withRetry<T>(
   fn: () => Promise<T>,
-  maxAttempts = 2,
+  maxAttempts = 3,
   skipKeyQuotaRetry = false
 ): Promise<T> {
   let lastError: unknown;
@@ -252,8 +252,9 @@ async function withRetry<T>(
       if (!isTransientApiError(err) || attempt === maxAttempts) {
         throw err;
       }
-      const jitter = Math.floor(Math.random() * 400);
-      await new Promise((r) => setTimeout(r, 1200 * Math.pow(2, attempt - 1) + jitter));
+      const jitter = Math.floor(Math.random() * 600);
+      const delayMs = 2000 * Math.pow(2, attempt - 1) + jitter;
+      await new Promise((r) => setTimeout(r, delayMs));
     }
   }
   throw lastError;
@@ -268,11 +269,12 @@ async function withModelFallback<T>(
   let lastError: unknown;
   for (let i = 0; i < uniqueModels.length; i++) {
     const model = uniqueModels[i];
+    const isLast = i === uniqueModels.length - 1;
+    const attempts = isLast && !hasNextKey ? 4 : hasNextKey ? 2 : 2;
     try {
-      return await withRetry(() => fn(model), hasNextKey ? 1 : 2, hasNextKey);
+      return await withRetry(() => fn(model), attempts, hasNextKey);
     } catch (err: unknown) {
       lastError = err;
-      const isLast = i === uniqueModels.length - 1;
       if (isLast || !isFallbackEligibleError(err, hasNextKey)) {
         throw err;
       }
@@ -923,6 +925,7 @@ async function analyzeClipWithGemini(params: {
             ],
             config: {
               maxOutputTokens: 65536,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               systemInstruction: isDialogueOnly
                 ? `You are an expert audiovisual speech translator and multi-speaker dubbing director. Output ONLY spoken dialogue segments (segmentType: "dialogue") translating real human/character speech into ${targetLanguage}. Never skip spoken dialogue in the second half or final minutes of the clip. Write all metadata strictly in ${targetLanguage}. Output strictly valid JSON matching the requested schema.`
                 : `You are an expert film recap storyteller, multimodal video analyst, and dubbing director. Narrate and write all metadata (title, synopsis, shortDescription, hashtags, tags) strictly in ${targetLanguage}. Output strictly valid JSON matching the requested schema.`,
@@ -1098,86 +1101,95 @@ async function analyzeClipWithGemini(params: {
                 .filter(Boolean)
                 .join('\n');
 
-          const contResponse = await withModelFallback(
-            ANALYSIS_MODELS,
-            (model) =>
-              ai.models.generateContent({
-                model,
-                contents: [
-                  createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
-                  { text: continuationPrompt },
-                ],
-                config: {
-                  maxOutputTokens: 65536,
-                  systemInstruction: isDialogueOnly
-                    ? `You are an expert audiovisual speech translator. Recover any missed spoken dialogue inside the specified time windows in ${targetLanguage}. Output ONLY real spoken dialogue (never narration) in valid JSON.`
-                    : `You are an expert film recap storyteller and multimodal video analyst. Continue the synchronized timeline in ${targetLanguage}. Output strictly valid JSON matching the schema.`,
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                      characters: {
-                        type: Type.ARRAY,
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            name: { type: Type.STRING },
-                            gender: { type: Type.STRING },
-                            description: { type: Type.STRING },
+          try {
+            const contResponse = await withModelFallback(
+              ANALYSIS_MODELS,
+              (model) =>
+                ai.models.generateContent({
+                  model,
+                  contents: [
+                    createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
+                    { text: continuationPrompt },
+                  ],
+                  config: {
+                    maxOutputTokens: 65536,
+                    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                    systemInstruction: isDialogueOnly
+                      ? `You are an expert audiovisual speech translator. Recover any missed spoken dialogue inside the specified time windows in ${targetLanguage}. Output ONLY real spoken dialogue (never narration) in valid JSON.`
+                      : `You are an expert film recap storyteller and multimodal video analyst. Continue the synchronized timeline in ${targetLanguage}. Output strictly valid JSON matching the schema.`,
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                      type: Type.OBJECT,
+                      properties: {
+                        characters: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              name: { type: Type.STRING },
+                              gender: { type: Type.STRING },
+                              description: { type: Type.STRING },
+                            },
+                            required: ['name', 'gender', 'description'],
                           },
-                          required: ['name', 'gender', 'description'],
+                        },
+                        segments: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              startTime: { type: Type.NUMBER },
+                              endTime: { type: Type.NUMBER },
+                              segmentType: { type: Type.STRING },
+                              speakerName: { type: Type.STRING },
+                              speakerGender: { type: Type.STRING },
+                              sceneVisual: { type: Type.STRING },
+                              originalDialogue: { type: Type.STRING },
+                              translatedText: { type: Type.STRING },
+                              emotionStyle: { type: Type.STRING },
+                            },
+                            required: [
+                              'startTime',
+                              'endTime',
+                              'segmentType',
+                              'speakerName',
+                              'speakerGender',
+                              'sceneVisual',
+                              'originalDialogue',
+                              'translatedText',
+                              'emotionStyle',
+                            ],
+                          },
                         },
                       },
-                      segments: {
-                        type: Type.ARRAY,
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            startTime: { type: Type.NUMBER },
-                            endTime: { type: Type.NUMBER },
-                            segmentType: { type: Type.STRING },
-                            speakerName: { type: Type.STRING },
-                            speakerGender: { type: Type.STRING },
-                            sceneVisual: { type: Type.STRING },
-                            originalDialogue: { type: Type.STRING },
-                            translatedText: { type: Type.STRING },
-                            emotionStyle: { type: Type.STRING },
-                          },
-                          required: [
-                            'startTime',
-                            'endTime',
-                            'segmentType',
-                            'speakerName',
-                            'speakerGender',
-                            'sceneVisual',
-                            'originalDialogue',
-                            'translatedText',
-                            'emotionStyle',
-                          ],
-                        },
-                      },
+                      required: ['segments'],
                     },
-                    required: ['segments'],
                   },
-                },
-              }),
-            hasNextKey
-          );
+                }),
+              hasNextKey
+            );
 
-          const contParsed = JSON.parse((contResponse.text ?? '{}').trim());
-          const contChars = Array.isArray(contParsed.characters) ? contParsed.characters : [];
-          const contSegs = Array.isArray(contParsed.segments) ? contParsed.segments : [];
-          if (contSegs.length === 0) break;
+            const contParsed = JSON.parse((contResponse.text ?? '{}').trim());
+            const contChars = Array.isArray(contParsed.characters) ? contParsed.characters : [];
+            const contSegs = Array.isArray(contParsed.segments) ? contParsed.segments : [];
+            if (contSegs.length === 0) break;
 
-          rawChars.push(...contChars);
-          collectedSegments.push(...contSegs);
-          normalized = normalizeCharactersAndSegments(
-            rawChars,
-            collectedSegments,
-            effectiveDuration,
-            chunkContext?.existingCharacters,
-            isDialogueOnly
-          );
+            rawChars.push(...contChars);
+            collectedSegments.push(...contSegs);
+            normalized = normalizeCharactersAndSegments(
+              rawChars,
+              collectedSegments,
+              effectiveDuration,
+              chunkContext?.existingCharacters,
+              isDialogueOnly
+            );
+          } catch (gapErr) {
+            console.warn(
+              'Optional gap-check pass skipped due to upstream error:',
+              gapErr instanceof Error ? gapErr.message : gapErr
+            );
+            break;
+          }
         }
       }
 
@@ -1285,36 +1297,55 @@ async function runAnalysisJob(
       job.statusMessage = `Preparing part ${i + 1}/${totalChunks} (${formatHhMmSs(chunkStart)} – ${formatHhMmSs(chunkEnd)})...`;
 
       try {
+        if (i > 0) {
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+
         await extractAnalysisChunk(
           ffmpegBin,
           videoRec.filePath,
           chunkStart,
           chunkDur,
           probe.hasAudio,
-          chunkPath
+          chunkPath,
+          isDialogueOnly ? 1 : 2
         );
 
         job.statusMessage = `Analyzing part ${i + 1}/${totalChunks} (${formatHhMmSs(chunkStart)} – ${formatHhMmSs(chunkEnd)})...`;
 
-        const chunkResult = await analyzeClipWithGemini({
-          clipPath: chunkPath,
-          mimeType: 'video/mp4',
-          durationHint: chunkDur,
-          targetLanguage: options.targetLanguage,
-          recapTone: options.recapTone,
-          narrationDepth: options.narrationDepth,
-          maxGapPasses: 1,
-          includeMetadata: false,
-          chunkContext: {
-            partIndex: i,
-            totalParts: totalChunks,
-            globalStartSec: chunkStart,
-            globalEndSec: chunkEnd,
-            totalVideoDuration: effectiveTotal,
-            previousSummary: partSynopses.slice(-2).join(' '),
-            existingCharacters: mergedCharacters,
-          },
-        });
+        let chunkResult!: Awaited<ReturnType<typeof analyzeClipWithGemini>>;
+        for (let busyAttempt = 1; busyAttempt <= 3; busyAttempt++) {
+          try {
+            chunkResult = await analyzeClipWithGemini({
+              clipPath: chunkPath,
+              mimeType: 'video/mp4',
+              durationHint: chunkDur,
+              targetLanguage: options.targetLanguage,
+              recapTone: options.recapTone,
+              narrationDepth: options.narrationDepth,
+              maxGapPasses: 1,
+              includeMetadata: false,
+              chunkContext: {
+                partIndex: i,
+                totalParts: totalChunks,
+                globalStartSec: chunkStart,
+                globalEndSec: chunkEnd,
+                totalVideoDuration: effectiveTotal,
+                previousSummary: partSynopses.slice(-2).join(' '),
+                existingCharacters: mergedCharacters,
+              },
+            });
+            break;
+          } catch (chunkErr) {
+            if (!isTransientApiError(chunkErr) || busyAttempt === 3) {
+              throw chunkErr;
+            }
+            const waitSec = busyAttempt * 10;
+            job.statusMessage = `Gemini busy on part ${i + 1}/${totalChunks} — auto-retrying in ${waitSec}s...`;
+            await new Promise((r) => setTimeout(r, waitSec * 1000));
+            job.statusMessage = `Retrying part ${i + 1}/${totalChunks} (${formatHhMmSs(chunkStart)} – ${formatHhMmSs(chunkEnd)})...`;
+          }
+        }
 
         if (i === 0 && chunkResult.detectedSourceLanguage) {
           detectedSourceLanguage = chunkResult.detectedSourceLanguage;

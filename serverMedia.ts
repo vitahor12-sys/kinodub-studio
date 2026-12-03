@@ -345,8 +345,10 @@ export async function extractAnalysisChunk(
   startSec: number,
   durationSec: number,
   hasAudio: boolean,
-  outPath: string
+  outPath: string,
+  fps = 2
 ): Promise<void> {
+  const safeFps = Math.max(1, Math.min(4, Math.round(fps)));
   const args = [
     '-y',
     '-ss',
@@ -356,7 +358,7 @@ export async function extractAnalysisChunk(
     '-i',
     srcPath,
     '-vf',
-    "scale='min(640,iw)':-2,fps=2",
+    `scale='min(640,iw)':-2,fps=${safeFps}`,
     '-c:v',
     'libx264',
     '-preset',
