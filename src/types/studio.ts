@@ -41,6 +41,9 @@ export interface RecapSegment {
 
 export interface ProjectAnalysis {
   title: string;
+  shortDescription?: string;
+  hashtags?: string[];
+  tags?: string[];
   detectedSourceLanguage: string;
   synopsis: string;
   videoDurationSeconds: number;

@@ -217,6 +217,13 @@ export function exportScriptTxt(
     `TARGET LANGUAGE: ${targetLanguage}`,
     `MAIN NARRATOR (MALE): ${narratorVoice}`,
     `SYNOPSIS: ${analysis.synopsis}`,
+    ...(analysis.shortDescription ? [`SHORT DESCRIPTION: ${analysis.shortDescription}`] : []),
+    ...(analysis.hashtags && analysis.hashtags.length > 0
+      ? [`HASHTAGS: ${analysis.hashtags.join(' ')}`]
+      : []),
+    ...(analysis.tags && analysis.tags.length > 0
+      ? [`TAGS: ${analysis.tags.join(', ')}`]
+      : []),
     '',
     'CHARACTER VOICE CAST:',
     ...analysis.characters.map(

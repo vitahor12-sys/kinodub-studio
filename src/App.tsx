@@ -43,6 +43,7 @@ export default function App() {
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
   const [isTranslating, setIsTranslating] = useState<boolean>(false);
   const [isEnriching, setIsEnriching] = useState<boolean>(false);
+  const [isGeneratingMetadata, setIsGeneratingMetadata] = useState<boolean>(false);
   const [analyzeStatus, setAnalyzeStatus] = useState<string>('');
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
 
@@ -162,6 +163,9 @@ export default function App() {
           ...prev,
           title: data.title || prev.title,
           synopsis: data.synopsis || prev.synopsis,
+          shortDescription: data.shortDescription || prev.shortDescription,
+          hashtags: Array.isArray(data.hashtags) && data.hashtags.length > 0 ? data.hashtags : prev.hashtags,
+          tags: Array.isArray(data.tags) && data.tags.length > 0 ? data.tags : prev.tags,
           segments: prev.segments.map((seg) => {
             const updated = translationMap.get(seg.id);
             if (!updated) return seg;
@@ -229,6 +233,55 @@ export default function App() {
     } finally {
       setIsEnriching(false);
     }
+  };
+
+  const handleGenerateMetadata = async () => {
+    if (!analysis) return;
+    setIsGeneratingMetadata(true);
+    setAnalyzeError(null);
+    setAnalyzeStatus(`Generating catchy movie title, hashtags, tags & short description in ${targetLanguage}...`);
+
+    try {
+      const res = await fetch('/api/generate-metadata', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: analysis.title,
+          synopsis: analysis.synopsis,
+          detectedSourceLanguage: analysis.detectedSourceLanguage,
+          targetLanguage,
+          recapTone,
+          segments: analysis.segments,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Metadata generation failed.');
+      }
+
+      setAnalysis((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          title: data.title || prev.title,
+          shortDescription: data.shortDescription || prev.shortDescription,
+          hashtags: Array.isArray(data.hashtags) ? data.hashtags : prev.hashtags,
+          tags: Array.isArray(data.tags) ? data.tags : prev.tags,
+        };
+      });
+      setAnalyzeStatus('');
+    } catch (err) {
+      setAnalyzeError(err instanceof Error ? err.message : 'Unable to generate title and tags.');
+      setAnalyzeStatus('');
+    } finally {
+      setIsGeneratingMetadata(false);
+    }
+  };
+
+  const handleUpdateMetadata = (
+    patch: Partial<Pick<ProjectAnalysis, 'title' | 'shortDescription' | 'hashtags' | 'tags'>>
+  ) => {
+    setAnalysis((prev) => (prev ? { ...prev, ...patch } : prev));
   };
 
   const resolveVoiceForSegment = (
@@ -670,9 +723,12 @@ export default function App() {
                 activeSegmentId={activeSegmentId}
                 isBatchSynthesizing={isBatchSynthesizing}
                 batchProgress={batchProgress}
+                isGeneratingMetadata={isGeneratingMetadata}
                 onUpdateTitle={(title) =>
                   setAnalysis((prev) => (prev ? { ...prev, title } : prev))
                 }
+                onUpdateMetadata={handleUpdateMetadata}
+                onGenerateMetadata={handleGenerateMetadata}
                 onUpdateSegment={handleUpdateSegment}
                 onAddSegment={handleAddSegment}
                 onDeleteSegment={handleDeleteSegment}
@@ -708,6 +764,9 @@ export default function App() {
             originalVolume={originalVolume}
             voiceoverVolume={voiceoverVolume}
             subtitleScale={subtitleScale}
+            isGeneratingMetadata={isGeneratingMetadata}
+            onUpdateMetadata={handleUpdateMetadata}
+            onGenerateMetadata={handleGenerateMetadata}
           />
         )}
       </main>

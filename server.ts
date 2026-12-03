@@ -73,6 +73,52 @@ const EXTENSION_MIME_MAP: Record<string, string> = {
 const MALE_VOICES = new Set(['Charon', 'Fenrir', 'Puck']);
 const ALL_VOICES = new Set(['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr']);
 
+function normalizeHashtags(raw: unknown): string[] {
+  const rawList: string[] = Array.isArray(raw)
+    ? raw.map((item) => String(item ?? ''))
+    : typeof raw === 'string'
+      ? raw.split(/[\s,;\r\n]+/)
+      : [];
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawList) {
+    const cleaned = item
+      .trim()
+      .replace(/^#+/, '')
+      .replace(/[^\p{L}\p{N}_]+/gu, '');
+    if (!cleaned) continue;
+    const tag = `#${cleaned}`;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(tag);
+    if (out.length >= 15) break;
+  }
+  return out;
+}
+
+function normalizeTags(raw: unknown): string[] {
+  const rawList: string[] = Array.isArray(raw)
+    ? raw.map((item) => String(item ?? ''))
+    : typeof raw === 'string'
+      ? raw.split(/[,\r\n]+/)
+      : [];
+
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawList) {
+    const cleaned = item.trim().replace(/^#+/, '').replace(/\s+/g, ' ');
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
 const ANALYSIS_MODELS = [
   ...(process.env.GEMINI_ANALYSIS_MODEL ? [process.env.GEMINI_ANALYSIS_MODEL] : []),
   'gemini-4-hydrogen',
@@ -669,6 +715,7 @@ async function startServer() {
                 `4. Exact Audio-Visual Speech Sync: Anchor startTime and endTime to the exact second the speaker starts and stops talking. Translate what they actually say naturally into ${targetLanguage} inside translatedText, calibrated to fit (endTime - startTime) cleanly when spoken aloud.`,
                 '5. Context Fields: In originalDialogue, put the exact transcribed speech heard in the video. In sceneVisual, briefly note who is speaking.',
                 '6. Expressive Direction: Provide a specific emotionStyle matching the speaker’s real vocal tone (e.g., "Natural conversational", "Urgent shout", "Soft emotional plea").',
+                `7. Publish & Hook Kit: Also output a catchy movie/video hook title (title) in ${targetLanguage}, a punchy 2-4 sentence social shortDescription explaining the video's main hook and tension without spoiling everything, 10-14 hashtags mixing popular trend tags (e.g. #MovieRecap #MustWatch #FilmDub #ViralVideo) with specific story hook keywords, and 12-18 popular searchable SEO upload tags (without #).`,
               ].join('\n')
             : [
                 `Analyze this video exhaustively frame-by-frame and audio-by-audio from 0.0s ALL THE WAY until the very final second.`,
@@ -687,6 +734,7 @@ async function startServer() {
                 '6. Unhurried Spoken Pacing & A/V Sync: Anchor startTime and endTime to the visual beat. Keep translatedText concise (~1.6–1.9 words/sec in English, or equivalent relaxed spoken length in ' + targetLanguage + ') with ~20% timing margin inside (endTime - startTime) so the voiceover speaks calmly, clearly, and stays easy to understand without speeding up.',
                 '7. Rich Visual & Source Context: In sceneVisual, list the characters, actions, objects/props, and setting in detail. In originalDialogue, transcribe or summarize the spoken foreign-language audio (or "[Visual Action — silent beat]" if silent).',
                 '8. Expressive Direction: Provide a specific emotionStyle (e.g., "Suspenseful, steady cinematic narrator", "Urgent whisper", "Shocked confrontation") to guide Text-to-Speech delivery.',
+                `9. Publish & Hook Kit: Output a high-CTR movie/recap hook title (title) in ${targetLanguage}, a compelling 2-4 sentence social shortDescription of this video's hook and premise, 10-14 hashtags combining popular trending recap/movie hashtags (e.g. #MovieRecap #FilmSummary #MustWatch #StoryExplained) with specific plot hook keywords, and 12-18 popular searchable SEO upload tags (plain keyword phrases without #).`,
               ].join('\n');
 
           const response = await withModelFallback(
@@ -708,7 +756,24 @@ async function startServer() {
                     properties: {
                       title: {
                         type: Type.STRING,
-                        description: 'Engaging recap title in the target language.',
+                        description: 'Catchy, high-CTR movie/recap hook title in the target language.',
+                      },
+                      shortDescription: {
+                        type: Type.STRING,
+                        description:
+                          'Engaging 2-4 sentence social/YouTube short description summarizing the video hook, premise, and stakes in the target language.',
+                      },
+                      hashtags: {
+                        type: Type.ARRAY,
+                        description:
+                          '10-14 hashtags starting with # mixing popular trend tags and video-specific hook keywords.',
+                        items: { type: Type.STRING },
+                      },
+                      tags: {
+                        type: Type.ARRAY,
+                        description:
+                          '12-18 popular searchable SEO keyword tags (without #) for YouTube, TikTok, or Reels.',
+                        items: { type: Type.STRING },
                       },
                       detectedSourceLanguage: {
                         type: Type.STRING,
@@ -791,6 +856,9 @@ async function startServer() {
                     },
                     required: [
                       'title',
+                      'shortDescription',
+                      'hashtags',
+                      'tags',
                       'detectedSourceLanguage',
                       'synopsis',
                       'videoDurationSeconds',
@@ -1049,6 +1117,9 @@ async function startServer() {
 
           return {
             title: String(parsed.title || 'Untitled Video Recap'),
+            shortDescription: String(parsed.shortDescription || parsed.synopsis || ''),
+            hashtags: normalizeHashtags(parsed.hashtags),
+            tags: normalizeTags(parsed.tags),
             detectedSourceLanguage: String(parsed.detectedSourceLanguage || 'Foreign Language'),
             synopsis: String(parsed.synopsis || ''),
             videoDurationSeconds: effectiveDuration,
@@ -1123,6 +1194,7 @@ async function startServer() {
           ? '2. Translate ONLY the spoken dialogue naturally with authentic emotion and conversational flow. Do NOT add storytelling narration or visual commentary.'
           : '2. Keep narration clear, natural, and connected from beat to beat without making lines overly wordy.',
         '3. Keep each translatedText concise (~1.6–1.9 words/sec or equivalent calm spoken length) so it finishes comfortably inside its (endTime - startTime) window without sounding rushed.',
+        `4. Also adapt title, shortDescription (2-4 sentences), hashtags (10-14 #tags mixing popular trends + hook keywords), and tags (12-18 SEO keywords without #) into natural ${targetLanguage.trim()}.`,
         `Segments JSON:\n${JSON.stringify(compactInput)}`,
       ].join('\n');
 
@@ -1142,6 +1214,9 @@ async function startServer() {
                   properties: {
                     title: { type: Type.STRING },
                     synopsis: { type: Type.STRING },
+                    shortDescription: { type: Type.STRING },
+                    hashtags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    tags: { type: Type.ARRAY, items: { type: Type.STRING } },
                     translations: {
                       type: Type.ARRAY,
                       items: {
@@ -1155,7 +1230,7 @@ async function startServer() {
                       },
                     },
                   },
-                  required: ['title', 'synopsis', 'translations'],
+                  required: ['title', 'synopsis', 'shortDescription', 'hashtags', 'tags', 'translations'],
                 },
               },
             }),
@@ -1165,7 +1240,108 @@ async function startServer() {
         return JSON.parse((response.text ?? '{}').trim());
       });
 
-      res.json(parsed);
+      res.json({
+        ...parsed,
+        hashtags: normalizeHashtags(parsed.hashtags),
+        tags: normalizeTags(parsed.tags),
+      });
+    } catch (err) {
+      const { status, message } = getErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/generate-metadata', async (req, res) => {
+    try {
+      const {
+        title,
+        synopsis,
+        detectedSourceLanguage,
+        targetLanguage,
+        recapTone,
+        segments,
+      } = req.body || {};
+
+      const segmentList = Array.isArray(segments) ? segments : [];
+      if (segmentList.length === 0 && !String(title || '').trim() && !String(synopsis || '').trim()) {
+        res.status(400).json({ error: 'Analyze a video first before generating title, hashtags, and tags.' });
+        return;
+      }
+
+      const lang =
+        typeof targetLanguage === 'string' && targetLanguage.trim()
+          ? targetLanguage.trim().slice(0, 60)
+          : 'English';
+
+      const compactContext = segmentList
+        .slice(0, 65)
+        .map((s: Record<string, unknown>) => ({
+          time: `${Number(s.startTime || 0).toFixed(1)}s`,
+          type: String(s.segmentType || ''),
+          speaker: String(s.speakerName || ''),
+          visual: String(s.sceneVisual || '').slice(0, 140),
+          line: String(s.translatedText || s.originalDialogue || '').slice(0, 180),
+        }));
+
+      const prompt = [
+        `Based on this analyzed video script and visual breakdown, create high-performing publishing metadata in ${lang}.`,
+        `Source language context: ${String(detectedSourceLanguage || 'Foreign Language')}.`,
+        `Video format/tone: ${String(recapTone || 'movie-recap')}.`,
+        title ? `Current working title: ${String(title)}` : '',
+        synopsis ? `Current synopsis: ${String(synopsis)}` : '',
+        '',
+        'Generate all 4 items strictly tailored to this exact video analysis:',
+        `1. title: A catchy, high-CTR movie/video hook title in ${lang} (curiosity gap, emotional stakes, no clickbait lies).`,
+        `2. shortDescription: A punchy 2-4 sentence description in ${lang} summarizing the core story hook, character conflict, and why viewers should watch until the end.`,
+        '3. hashtags: 10-14 hashtags starting with # mixing popular high-reach trends (e.g. #MovieRecap #FilmSummary #StoryExplained #MustWatch #ViralReels) AND specific plot/genre/hook keywords from this video.',
+        '4. tags: 12-18 popular searchable upload keyword tags (plain words/phrases WITHOUT #) covering movie genre, story theme, recap/dub keywords, and specific plot hooks.',
+        '',
+        `Video Script & Visual Context JSON:\n${JSON.stringify(compactContext)}`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const parsed = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
+        const response = await withModelFallback(
+          ANALYSIS_MODELS,
+          (model) =>
+            ai.models.generateContent({
+              model,
+              contents: prompt,
+              config: {
+                systemInstruction:
+                  'You are a viral film-recap & video SEO strategist. Return strictly valid JSON matching the schema.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    shortDescription: { type: Type.STRING },
+                    hashtags: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                    tags: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                  },
+                  required: ['title', 'shortDescription', 'hashtags', 'tags'],
+                },
+              },
+            }),
+          hasNextKey
+        );
+
+        return JSON.parse((response.text ?? '{}').trim());
+      });
+
+      res.json({
+        title: String(parsed.title || title || 'Untitled Video Recap').trim(),
+        shortDescription: String(parsed.shortDescription || synopsis || '').trim(),
+        hashtags: normalizeHashtags(parsed.hashtags),
+        tags: normalizeTags(parsed.tags),
+      });
     } catch (err) {
       const { status, message } = getErrorMessage(err);
       res.status(status).json({ error: message });

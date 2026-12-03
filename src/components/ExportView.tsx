@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Download, FileAudio, FileText, Film, X } from 'lucide-react';
+import { Check, Copy, Download, FileAudio, FileText, Film, RefreshCw, X } from 'lucide-react';
 import { ProjectAnalysis } from '../types/studio';
 import {
   buildMasterVoiceoverWav,
@@ -18,6 +18,11 @@ interface ExportViewProps {
   originalVolume: number;
   voiceoverVolume: number;
   subtitleScale: number;
+  isGeneratingMetadata: boolean;
+  onUpdateMetadata: (
+    patch: Partial<Pick<ProjectAnalysis, 'title' | 'shortDescription' | 'hashtags' | 'tags'>>
+  ) => void;
+  onGenerateMetadata: () => void;
 }
 
 function triggerDownload(blob: Blob, filename: string) {
@@ -40,11 +45,24 @@ export const ExportView: React.FC<ExportViewProps> = ({
   originalVolume,
   voiceoverVolume,
   subtitleScale,
+  isGeneratingMetadata,
+  onUpdateMetadata,
+  onGenerateMetadata,
 }) => {
   const [exportStatus, setExportStatus] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [videoProgress, setVideoProgress] = useState<number | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const handleCopyText = (key: string, text: string) => {
+    if (!text.trim()) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedKey(key);
+    window.setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? null : prev));
+    }, 1800);
+  };
 
   if (!analysis) {
     return (
@@ -325,6 +343,160 @@ export const ExportView: React.FC<ExportViewProps> = ({
           {exportError}
         </div>
       )}
+
+      {/* Social & YouTube Publishing Kit */}
+      <div className="mt-6 rounded-md border border-slate-800 bg-[#0B0F17] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+          <div>
+            <h3 className="text-sm font-semibold text-white">
+              Publish &amp; Hook Kit — Movie Title, Short Description, Hashtags &amp; Tags
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-400">
+              Ready-to-paste upload metadata generated from your video analysis.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const hashtagsLine = (analysis.hashtags || []).join(' ');
+                const fullBundle = [
+                  analysis.title,
+                  '',
+                  analysis.shortDescription || analysis.synopsis || '',
+                  '',
+                  hashtagsLine,
+                ]
+                  .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+                  .join('\n');
+                handleCopyText('all', fullBundle);
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-700 bg-[#111827] px-3 text-xs font-medium text-slate-200 hover:border-slate-500 hover:text-white whitespace-nowrap shrink-0"
+            >
+              {copiedKey === 'all' ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              {copiedKey === 'all' ? 'Copied All' : 'Copy Post Kit'}
+            </button>
+            <button
+              type="button"
+              disabled={isGeneratingMetadata}
+              onClick={onGenerateMetadata}
+              className="inline-flex h-8 items-center gap-1.5 rounded-md bg-blue-600 px-3 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isGeneratingMetadata ? 'animate-spin' : ''}`} />
+              {isGeneratingMetadata ? 'Generating...' : 'Regenerate Title & Tags'}
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-300">Movie Title</span>
+              <button
+                type="button"
+                onClick={() => handleCopyText('title', analysis.title)}
+                className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white"
+              >
+                {copiedKey === 'title' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copiedKey === 'title' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <input
+              type="text"
+              value={analysis.title}
+              onChange={(e) => onUpdateMetadata({ title: e.target.value })}
+              className="w-full rounded-md border border-slate-800 bg-[#111827] px-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-300">
+                Hashtags (Popular Trend &amp; Hook Key)
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopyText('hashtags', (analysis.hashtags || []).join(' '))}
+                className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white"
+              >
+                {copiedKey === 'hashtags' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copiedKey === 'hashtags' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <input
+              type="text"
+              value={(analysis.hashtags || []).join(' ')}
+              onChange={(e) => {
+                const parsed = e.target.value
+                  .split(/[\s,]+/)
+                  .map((t) => t.trim())
+                  .filter(Boolean)
+                  .map((t) => (t.startsWith('#') ? t : `#${t}`));
+                onUpdateMetadata({ hashtags: parsed });
+              }}
+              placeholder="#MovieRecap #MustWatch #FilmSummary"
+              className="w-full rounded-md border border-slate-800 bg-[#111827] px-3 py-2 font-mono text-xs text-blue-300 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-300">
+                Short Description of Video Analysis
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  handleCopyText('desc', analysis.shortDescription || analysis.synopsis || '')
+                }
+                className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white"
+              >
+                {copiedKey === 'desc' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copiedKey === 'desc' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={analysis.shortDescription ?? analysis.synopsis ?? ''}
+              onChange={(e) => onUpdateMetadata({ shortDescription: e.target.value })}
+              className="w-full rounded-md border border-slate-800 bg-[#111827] px-3 py-2 text-xs leading-relaxed text-slate-100 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-slate-300">
+                Tags (Popular Use Keywords)
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopyText('tags', (analysis.tags || []).join(', '))}
+                className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-white"
+              >
+                {copiedKey === 'tags' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                {copiedKey === 'tags' ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <textarea
+              rows={3}
+              value={(analysis.tags || []).join(', ')}
+              onChange={(e) => {
+                const parsed = e.target.value
+                  .split(',')
+                  .map((t) => t.trim())
+                  .filter(Boolean);
+                onUpdateMetadata({ tags: parsed });
+              }}
+              placeholder="movie recap, film summary, thriller explained..."
+              className="w-full rounded-md border border-slate-800 bg-[#111827] px-3 py-2 text-xs leading-relaxed text-slate-200 focus:border-blue-500 focus:outline-none"
+            />
+          </div>
+        </div>
+      </div>
     </section>
   );
 };
