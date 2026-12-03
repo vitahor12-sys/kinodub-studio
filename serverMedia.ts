@@ -2,10 +2,12 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
+const __dirnameCompat = path.dirname(fileURLToPath(import.meta.url));
 
 export interface MediaProbeInfo {
   durationSeconds: number;
@@ -23,32 +25,74 @@ export interface ServerExportSegment {
   audioBase64?: string;
 }
 
+function isExecutableBinary(filePath: string): boolean {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return false;
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size < 100_000) return false;
+    try {
+      fs.chmodSync(filePath, 0o755);
+    } catch {
+      // ignore chmod errors on read-only paths
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveFfmpegBinary(): string {
   const candidates: string[] = [];
+
   if (process.env.FFMPEG_PATH) {
     candidates.push(process.env.FFMPEG_PATH);
   }
+
   try {
     const staticBin = require('ffmpeg-static') as string | null;
-    if (staticBin) {
-      candidates.push(staticBin);
-    }
+    if (staticBin) candidates.push(staticBin);
   } catch {
     // ignore if ffmpeg-static unavailable
   }
-  candidates.push('/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg');
+
+  try {
+    const installer = require('@ffmpeg-installer/ffmpeg') as { path?: string } | null;
+    if (installer?.path) candidates.push(installer.path);
+  } catch {
+    // ignore if @ffmpeg-installer/ffmpeg unavailable
+  }
+
+  try {
+    const linux64 = require('@ffmpeg-installer/linux-x64') as { path?: string } | null;
+    if (linux64?.path) candidates.push(linux64.path);
+  } catch {
+    // ignore if @ffmpeg-installer/linux-x64 unavailable
+  }
+
+  const roots = [process.cwd(), __dirnameCompat, path.resolve(__dirnameCompat, '..')];
+  for (const root of roots) {
+    candidates.push(
+      path.join(root, 'node_modules', 'ffmpeg-static', 'ffmpeg'),
+      path.join(root, 'node_modules', '@ffmpeg-installer', 'linux-x64', 'ffmpeg'),
+      path.join(root, 'node_modules', '@ffmpeg-installer', 'linux-arm64', 'ffmpeg')
+    );
+  }
+
+  candidates.push('/usr/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/bin/ffmpeg');
+
+  if (process.env.PATH) {
+    for (const dir of process.env.PATH.split(path.delimiter)) {
+      if (dir) candidates.push(path.join(dir, 'ffmpeg'));
+    }
+  }
 
   for (const binPath of candidates) {
-    if (binPath && fs.existsSync(binPath)) {
-      try {
-        fs.chmodSync(binPath, 0o755);
-      } catch {
-        // ignore chmod errors on read-only paths
-      }
+    if (isExecutableBinary(binPath)) {
       return binPath;
     }
   }
-  return 'ffmpeg';
+
+  throw new Error('FFmpeg binary not found on server. Verify @ffmpeg-installer/linux-x64 or FFMPEG_PATH.');
 }
 
 export async function probeMediaFile(
@@ -62,7 +106,10 @@ export async function probeMediaFile(
     });
     stderrText = `${res.stdout || ''}\n${res.stderr || ''}`;
   } catch (err: unknown) {
-    const execErr = err as { stderr?: string; stdout?: string };
+    const execErr = err as { stderr?: string; stdout?: string; code?: string };
+    if (execErr.code === 'ENOENT') {
+      throw err;
+    }
     stderrText = `${execErr.stdout || ''}\n${execErr.stderr || ''}`;
   }
 
@@ -117,7 +164,9 @@ export async function extractAnalysisChunk(
     'ultrafast',
     '-crf',
     '30',
-    ...(hasAudio ? ['-c:a', 'aac', '-b:a', '64k'] : ['-an']),
+    '-pix_fmt',
+    'yuv420p',
+    ...(hasAudio ? ['-c:a', 'aac', '-b:a', '64k', '-ac', '2', '-ar', '44100'] : ['-an']),
     '-movflags',
     '+faststart',
     outPath,
@@ -516,7 +565,7 @@ export async function runServerMp4Export(options: {
   const useOrigAudio = hasSourceAudio && origVol > 0.001;
 
   const filterComplex = useOrigAudio
-    ? `[0:v]${videoFilter}[vout];[0:a]volume=${origVol.toFixed(3)}[orig];[1:a]volume=${dubVol.toFixed(3)}[dub];[orig][dub]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[aout]`
+    ? `[0:v]${videoFilter}[vout];[0:a]volume=${origVol.toFixed(3)}[orig];[1:a]volume=${dubVol.toFixed(3)}[dub];[orig][dub]amix=inputs=2:duration=first:dropout_transition=0,volume=2.0[aout]`
     : `[0:v]${videoFilter}[vout];[1:a]volume=${dubVol.toFixed(3)}[aout]`;
 
   const args = [
