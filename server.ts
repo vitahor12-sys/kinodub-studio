@@ -610,7 +610,7 @@ function normalizeCharactersAndSegments(
         seg.startTime = shiftedStart;
         seg.endTime = Number(
           Math.max(
-            seg.startTime + 0.8,
+            seg.startTime + minSegDuration,
             maxDur > 0 ? Math.min(maxDur, seg.endTime) : seg.endTime
           ).toFixed(2)
         );
@@ -922,8 +922,9 @@ async function analyzeClipWithGemini(params: {
               { text: prompt },
             ],
             config: {
+              maxOutputTokens: 65536,
               systemInstruction: isDialogueOnly
-                ? `You are an expert audiovisual speech translator and multi-speaker dubbing director. Output ONLY spoken dialogue segments (segmentType: "dialogue") translating real human/character speech into ${targetLanguage}. Write all metadata strictly in ${targetLanguage}. Output strictly valid JSON matching the requested schema.`
+                ? `You are an expert audiovisual speech translator and multi-speaker dubbing director. Output ONLY spoken dialogue segments (segmentType: "dialogue") translating real human/character speech into ${targetLanguage}. Never skip spoken dialogue in the second half or final minutes of the clip. Write all metadata strictly in ${targetLanguage}. Output strictly valid JSON matching the requested schema.`
                 : `You are an expert film recap storyteller, multimodal video analyst, and dubbing director. Narrate and write all metadata (title, synopsis, shortDescription, hashtags, tags) strictly in ${targetLanguage}. Output strictly valid JSON matching the requested schema.`,
               responseMimeType: 'application/json',
               responseSchema: {
@@ -1033,24 +1034,27 @@ async function analyzeClipWithGemini(params: {
         isDialogueOnly
       );
 
-      if (!isDialogueOnly && maxGapPasses > 0 && effectiveDuration > 0) {
+      if (maxGapPasses > 0 && effectiveDuration > 0) {
+        const minGapThreshold = isDialogueOnly ? 12.0 : 6.0;
+        const minTailThreshold = isDialogueOnly ? 10.0 : 5.5;
+
         const findLargeGaps = (segs: NormalizedSegment[], totalDur: number) => {
           const gaps: { from: number; to: number }[] = [];
           if (segs.length === 0) {
-            if (totalDur > 0) gaps.push({ from: 0, to: totalDur });
+            if (totalDur > minTailThreshold) gaps.push({ from: 0, to: totalDur });
             return gaps;
           }
-          if (segs[0].startTime > 6.0) {
+          if (segs[0].startTime > minGapThreshold) {
             gaps.push({ from: 0, to: segs[0].startTime });
           }
           for (let i = 1; i < segs.length; i++) {
             const gap = segs[i].startTime - segs[i - 1].endTime;
-            if (gap > 6.0) {
+            if (gap > minGapThreshold) {
               gaps.push({ from: segs[i - 1].endTime, to: segs[i].startTime });
             }
           }
           const lastEnd = segs[segs.length - 1].endTime;
-          if (totalDur > 0 && totalDur - lastEnd > 5.5) {
+          if (totalDur > 0 && totalDur - lastEnd > minTailThreshold) {
             gaps.push({ from: lastEnd, to: totalDur });
           }
           return gaps;
@@ -1066,22 +1070,33 @@ async function analyzeClipWithGemini(params: {
             .join(', ');
           const lastSeg = normalized.segments[normalized.segments.length - 1];
 
-          const continuationPrompt = [
-            `The clip timeline currently has un-narrated gaps exceeding the 6-second scene-to-scene delay limit or stopped before the end (${effectiveDuration.toFixed(2)}s).`,
-            `Analyze and narrate specifically these missing time windows: ${gapSummary}.`,
-            `Target narration & dialogue language: ${targetLanguage}.`,
-            `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
-            lastSeg
-              ? `Keep the storytelling style and continuity consistent with existing beats (e.g. "${lastSeg.translatedText}").`
-              : '',
-            'Rules:',
-            '1. Generate chronological, non-overlapping scenes inside the missing windows above so that NO gap/delay exceeds 6.0 seconds, while keeping comfortable 1.5s–4.5s silent pauses between scenes.',
-            '2. Give each scene enough duration so its TTS finishes calmly and completely before any inter-scene delay.',
-            '3. Keep segmentType "narration" strictly speakerName "Narrator" (Male) and use "dialogue" for spoken character lines.',
-            `4. Keep translatedText concise (~1.6–1.9 words/sec or equivalent relaxed spoken length in ${targetLanguage}).`,
-          ]
-            .filter(Boolean)
-            .join('\n');
+          const continuationPrompt = isDialogueOnly
+            ? [
+                `The Pure-Dialogue transcript currently has empty time windows with NO segments: ${gapSummary}.`,
+                `Listen carefully to the audio track inside ONLY these time windows (${gapSummary}) and check if any characters/people speak audible dialogue that was missed (especially near the end up to ${effectiveDuration.toFixed(2)}s).`,
+                `Target dubbing language: ${targetLanguage}.`,
+                'Rules:',
+                '1. Output ONLY segmentType "dialogue" for actual spoken human/character speech heard inside those windows.',
+                '2. ZERO NARRATION: Do NOT invent narration or describe silent actions. If a time window is genuinely silent or music-only with zero spoken words, return no segments for that window.',
+                `3. Anchor startTime and endTime strictly inside the missed windows and translate naturally into ${targetLanguage}.`,
+                '4. Keep existing character names/genders consistent where recognizable.',
+              ].join('\n')
+            : [
+                `The clip timeline currently has un-narrated gaps exceeding the 6-second scene-to-scene delay limit or stopped before the end (${effectiveDuration.toFixed(2)}s).`,
+                `Analyze and narrate specifically these missing time windows: ${gapSummary}.`,
+                `Target narration & dialogue language: ${targetLanguage}.`,
+                `Recap & dubbing directive: ${getToneDirective(recapTone)}`,
+                lastSeg
+                  ? `Keep the storytelling style and continuity consistent with existing beats (e.g. "${lastSeg.translatedText}").`
+                  : '',
+                'Rules:',
+                '1. Generate chronological, non-overlapping scenes inside the missing windows above so that NO gap/delay exceeds 6.0 seconds, while keeping comfortable 1.5s–4.5s silent pauses between scenes.',
+                '2. Give each scene enough duration so its TTS finishes calmly and completely before any inter-scene delay.',
+                '3. Keep segmentType "narration" strictly speakerName "Narrator" (Male) and use "dialogue" for spoken character lines.',
+                `4. Keep translatedText concise (~1.6–1.9 words/sec or equivalent relaxed spoken length in ${targetLanguage}).`,
+              ]
+                .filter(Boolean)
+                .join('\n');
 
           const contResponse = await withModelFallback(
             ANALYSIS_MODELS,
@@ -1093,7 +1108,10 @@ async function analyzeClipWithGemini(params: {
                   { text: continuationPrompt },
                 ],
                 config: {
-                  systemInstruction: `You are an expert film recap storyteller and multimodal video analyst. Continue the synchronized timeline in ${targetLanguage}. Output strictly valid JSON matching the schema.`,
+                  maxOutputTokens: 65536,
+                  systemInstruction: isDialogueOnly
+                    ? `You are an expert audiovisual speech translator. Recover any missed spoken dialogue inside the specified time windows in ${targetLanguage}. Output ONLY real spoken dialogue (never narration) in valid JSON.`
+                    : `You are an expert film recap storyteller and multimodal video analyst. Continue the synchronized timeline in ${targetLanguage}. Output strictly valid JSON matching the schema.`,
                   responseMimeType: 'application/json',
                   responseSchema: {
                     type: Type.OBJECT,
@@ -1158,7 +1176,7 @@ async function analyzeClipWithGemini(params: {
             collectedSegments,
             effectiveDuration,
             chunkContext?.existingCharacters,
-            false
+            isDialogueOnly
           );
         }
       }
@@ -1218,8 +1236,9 @@ async function runAnalysisJob(
     const totalDuration =
       probe.durationSeconds > 0 ? probe.durationSeconds : Math.max(0, options.durationHint);
 
-    // Single-pass direct upload for <= 12 minutes & <= 180 MB; chunked 10-min timeline for > 12 min (supports 2h+)
-    const shouldChunk = totalDuration > 720 || videoRec.totalSize > 180 * 1024 * 1024;
+    // Single-pass direct upload for <= 6 minutes & <= 180 MB; 4-5 min chunks for longer videos so dense dialogue never truncates
+    const isDialogueOnly = options.recapTone === 'dialogue-only';
+    const shouldChunk = totalDuration > 360 || videoRec.totalSize > 180 * 1024 * 1024;
 
     if (!shouldChunk) {
       job.progressPct = 20;
@@ -1231,7 +1250,7 @@ async function runAnalysisJob(
         targetLanguage: options.targetLanguage,
         recapTone: options.recapTone,
         narrationDepth: options.narrationDepth,
-        maxGapPasses: 2,
+        maxGapPasses: isDialogueOnly ? 1 : 2,
         includeMetadata: true,
       });
 
@@ -1246,11 +1265,10 @@ async function runAnalysisJob(
       return;
     }
 
-    // Long movie (> 12 min, 34m, 2h+): split into 10-minute (600s) lightweight chunks sequentially
-    const chunkSeconds = 600;
-    const effectiveTotal = totalDuration > 0 ? totalDuration : 600;
+    // Long movie (> 6 min, 34m, 2h+): split into 4-minute (dialogue-only) or 5-minute (recap) chunks sequentially
+    const chunkSeconds = isDialogueOnly ? 240 : 300;
+    const effectiveTotal = totalDuration > 0 ? totalDuration : chunkSeconds;
     const totalChunks = Math.max(1, Math.ceil(effectiveTotal / chunkSeconds));
-    const isDialogueOnly = options.recapTone === 'dialogue-only';
 
     let mergedCharacters: NormalizedCharacter[] = [];
     const allSegments: NormalizedSegment[] = [];
@@ -1285,7 +1303,7 @@ async function runAnalysisJob(
           targetLanguage: options.targetLanguage,
           recapTone: options.recapTone,
           narrationDepth: options.narrationDepth,
-          maxGapPasses: isDialogueOnly ? 0 : 1,
+          maxGapPasses: 1,
           includeMetadata: false,
           chunkContext: {
             partIndex: i,
