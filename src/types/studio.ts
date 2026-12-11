@@ -2,6 +2,8 @@ export type SpeakerGender = 'Male' | 'Female';
 
 export type SegmentType = 'narration' | 'dialogue';
 
+export type TtsProvider = 'gemini' | 'edge';
+
 export type RecapTone = 'movie-recap' | 'documentary' | 'dramatic-dub' | 'fast-cut' | 'dialogue-only';
 
 export type NarrationDepth = 'balanced' | 'detailed' | 'continuous';
@@ -33,6 +35,8 @@ export interface RecapSegment {
   originalDialogue: string;
   translatedText: string;
   emotionStyle: string;
+  ttsProvider?: TtsProvider;
+  edgeVoiceId?: string;
   audioBase64?: string;
   audioDuration?: number;
   serverAudioId?: string;

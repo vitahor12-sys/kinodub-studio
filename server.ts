@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import express from 'express';
 import multer from 'multer';
 import { GoogleGenAI, ThinkingLevel, Type, createPartFromUri } from '@google/genai';
+import { EdgeTTS } from '@andresaya/edge-tts';
 import {
   buildServerMasterWavFile,
   ensureFfmpegBinary,
@@ -335,24 +336,153 @@ interface KeyAttemptContext {
   hasNextKey: boolean;
 }
 
+type KeyTelemetryStatus = 'ready' | 'active' | 'rate_limited' | 'invalid' | 'error';
+
+interface KeyTelemetryEntry {
+  keyNumber: number;
+  status: KeyTelemetryStatus;
+  successCount: number;
+  errorCount: number;
+  lastError?: string;
+  lastUsedAt?: number;
+}
+
+interface KeyRotationEvent {
+  id: string;
+  timestamp: number;
+  type: 'switch' | 'error';
+  fromKey: number;
+  toKey?: number;
+  totalKeys: number;
+  message: string;
+}
+
+const geminiTelemetry = {
+  activeKeyNumber: null as number | null,
+  keys: [] as KeyTelemetryEntry[],
+  recentEvents: [] as KeyRotationEvent[],
+};
+
+function syncGeminiTelemetryKeys(totalKeys: number) {
+  if (geminiTelemetry.keys.length === totalKeys) return;
+  const next: KeyTelemetryEntry[] = [];
+  for (let i = 0; i < totalKeys; i++) {
+    const existing = geminiTelemetry.keys[i];
+    next.push(
+      existing || {
+        keyNumber: i + 1,
+        status: 'ready',
+        successCount: 0,
+        errorCount: 0,
+      }
+    );
+  }
+  geminiTelemetry.keys = next;
+  if (geminiTelemetry.activeKeyNumber && geminiTelemetry.activeKeyNumber > totalKeys) {
+    geminiTelemetry.activeKeyNumber = null;
+  }
+}
+
+function classifyKeyErrorStatus(err: unknown): KeyTelemetryStatus {
+  const upper = extractFullErrorText(err).toUpperCase();
+  if (
+    upper.includes('429') ||
+    upper.includes('RESOURCE_EXHAUSTED') ||
+    upper.includes('QUOTA') ||
+    upper.includes('RATE_LIMIT')
+  ) {
+    return 'rate_limited';
+  }
+  if (
+    upper.includes('API_KEY_INVALID') ||
+    upper.includes('API KEY NOT VALID') ||
+    upper.includes('PERMISSION_DENIED') ||
+    upper.includes('401') ||
+    upper.includes('403')
+  ) {
+    return 'invalid';
+  }
+  return 'error';
+}
+
+function recordGeminiKeySuccess(keyIndex: number, totalKeys: number) {
+  syncGeminiTelemetryKeys(totalKeys);
+  const keyNumber = keyIndex + 1;
+  geminiTelemetry.activeKeyNumber = keyNumber;
+  const now = Date.now();
+  for (const entry of geminiTelemetry.keys) {
+    if (entry.keyNumber === keyNumber) {
+      entry.status = 'active';
+      entry.successCount += 1;
+      entry.lastError = undefined;
+      entry.lastUsedAt = now;
+    } else if (entry.status === 'active') {
+      entry.status = 'ready';
+    }
+  }
+}
+
+function recordGeminiKeyFailure(
+  keyIndex: number,
+  totalKeys: number,
+  err: unknown,
+  nextKeyIndex?: number
+) {
+  syncGeminiTelemetryKeys(totalKeys);
+  const keyNumber = keyIndex + 1;
+  const status = classifyKeyErrorStatus(err);
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const shortMsg = rawMsg.replace(/\s+/g, ' ').trim().slice(0, 140);
+  const now = Date.now();
+
+  const entry = geminiTelemetry.keys[keyIndex];
+  if (entry) {
+    entry.status = status;
+    entry.errorCount += 1;
+    entry.lastError = shortMsg;
+    entry.lastUsedAt = now;
+  }
+
+  const event: KeyRotationEvent = {
+    id: `${now}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: now,
+    type: nextKeyIndex !== undefined ? 'switch' : 'error',
+    fromKey: keyNumber,
+    toKey: nextKeyIndex !== undefined ? nextKeyIndex + 1 : undefined,
+    totalKeys,
+    message:
+      nextKeyIndex !== undefined
+        ? `Key #${keyNumber}/${totalKeys} failed (${shortMsg}) -> switched to Key #${nextKeyIndex + 1}/${totalKeys}`
+        : `Key #${keyNumber}/${totalKeys} failed (${shortMsg})`,
+  };
+  geminiTelemetry.recentEvents.unshift(event);
+  if (geminiTelemetry.recentEvents.length > 20) {
+    geminiTelemetry.recentEvents.length = 20;
+  }
+}
+
 async function withApiKeyFallback<T>(
   fn: (ctx: KeyAttemptContext) => Promise<T>
 ): Promise<T> {
   const keys = getGeminiApiKeys();
+  syncGeminiTelemetryKeys(keys.length);
   let lastError: unknown;
 
   for (let i = 0; i < keys.length; i++) {
     const ai = createAiClient(keys[i]);
     const hasNextKey = i < keys.length - 1;
     try {
-      return await fn({
+      const result = await fn({
         ai,
         keyIndex: i,
         totalKeys: keys.length,
         hasNextKey,
       });
+      recordGeminiKeySuccess(i, keys.length);
+      return result;
     } catch (err: unknown) {
       lastError = err;
+      recordGeminiKeyFailure(i, keys.length, err, hasNextKey ? i + 1 : undefined);
       if (!hasNextKey) {
         throw err;
       }
@@ -1905,6 +2035,17 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.get('/api/gemini/status', (_req, res) => {
+    const keys = parseGeminiApiKeys(process.env.GEMINI_API_KEY);
+    syncGeminiTelemetryKeys(keys.length);
+    res.json({
+      totalKeys: keys.length,
+      activeKeyNumber: geminiTelemetry.activeKeyNumber,
+      keys: geminiTelemetry.keys,
+      recentEvents: geminiTelemetry.recentEvents,
+    });
+  });
+
   // Chunked Video Upload (supports 2+ hour / multi-GB files cleanly)
   app.post('/api/upload/init', (req, res) => {
     try {
@@ -2533,14 +2674,134 @@ async function startServer() {
     }
   });
 
+const EDGE_VOICE_BY_LANGUAGE: Record<string, { Male: string; Female: string }> = {
+  khmer: { Male: 'km-KH-PisethNeural', Female: 'km-KH-SreymomNeural' },
+  english: { Male: 'en-US-AndrewNeural', Female: 'en-US-AvaNeural' },
+  chinese: { Male: 'zh-CN-YunxiNeural', Female: 'zh-CN-XiaoxiaoNeural' },
+  'mandarin chinese': { Male: 'zh-CN-YunxiNeural', Female: 'zh-CN-XiaoxiaoNeural' },
+  thai: { Male: 'th-TH-NiwatNeural', Female: 'th-TH-PremwadeeNeural' },
+  vietnamese: { Male: 'vi-VN-NamMinhNeural', Female: 'vi-VN-HoaiMyNeural' },
+  japanese: { Male: 'ja-JP-KeitaNeural', Female: 'ja-JP-NanamiNeural' },
+  korean: { Male: 'ko-KR-InJoonNeural', Female: 'ko-KR-SunHiNeural' },
+  french: { Male: 'fr-FR-HenriNeural', Female: 'fr-FR-DeniseNeural' },
+  spanish: { Male: 'es-ES-AlvaroNeural', Female: 'es-ES-ElviraNeural' },
+  german: { Male: 'de-DE-ConradNeural', Female: 'de-DE-KatjaNeural' },
+  hindi: { Male: 'hi-IN-MadhurNeural', Female: 'hi-IN-SwaraNeural' },
+  arabic: { Male: 'ar-SA-HamedNeural', Female: 'ar-SA-ZariyahNeural' },
+  indonesian: { Male: 'id-ID-ArdiNeural', Female: 'id-ID-GadisNeural' },
+  tagalog: { Male: 'fil-PH-AngeloNeural', Female: 'fil-PH-BlessicaNeural' },
+  portuguese: { Male: 'pt-BR-AntonioNeural', Female: 'pt-BR-FranciscaNeural' },
+  italian: { Male: 'it-IT-DiegoNeural', Female: 'it-IT-ElsaNeural' },
+  russian: { Male: 'ru-RU-DmitryNeural', Female: 'ru-RU-SvetlanaNeural' },
+  turkish: { Male: 'tr-TR-AhmetNeural', Female: 'tr-TR-EmelNeural' },
+};
+
+function resolveEdgeTtsVoice(
+  targetLanguage: unknown,
+  speakerGender: unknown,
+  requestedEdgeVoice: unknown
+): string {
+  if (
+    typeof requestedEdgeVoice === 'string' &&
+    /^[a-z]{2,3}-[A-Z]{2}-.+Neural$/i.test(requestedEdgeVoice.trim())
+  ) {
+    return requestedEdgeVoice.trim();
+  }
+  const langKey =
+    typeof targetLanguage === 'string' ? targetLanguage.trim().toLowerCase() : '';
+  const gender: 'Male' | 'Female' =
+    speakerGender === 'Female' ? 'Female' : 'Male';
+  const pair = EDGE_VOICE_BY_LANGUAGE[langKey] || EDGE_VOICE_BY_LANGUAGE.english;
+  return pair[gender];
+}
+
+async function synthesizeWithEdgeTts(text: string, edgeVoice: string): Promise<Buffer> {
+  const tts = new EdgeTTS();
+  await tts.synthesize(text, edgeVoice);
+  const mp3Buf = tts.toBuffer();
+  if (!mp3Buf || mp3Buf.length === 0) {
+    throw new Error('Microsoft Edge TTS returned empty audio.');
+  }
+
+  const ffmpegBin = await ensureFfmpegBinary();
+  const tempId = crypto.randomUUID();
+  const tmpMp3 = path.join(TTS_CACHE_DIR, `${tempId}.mp3`);
+  const tmpWav = path.join(TTS_CACHE_DIR, `${tempId}.tmp.wav`);
+  try {
+    fs.writeFileSync(tmpMp3, mp3Buf);
+    await execFileAsync(ffmpegBin, [
+      '-y',
+      '-i',
+      tmpMp3,
+      '-ar',
+      '24000',
+      '-ac',
+      '1',
+      '-c:a',
+      'pcm_s16le',
+      tmpWav,
+    ]);
+    return fs.readFileSync(tmpWav);
+  } finally {
+    try {
+      if (fs.existsSync(tmpMp3)) fs.unlinkSync(tmpMp3);
+    } catch {
+      // ignore cleanup failure
+    }
+    try {
+      if (fs.existsSync(tmpWav)) fs.unlinkSync(tmpWav);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
   app.post('/api/tts', async (req, res) => {
     try {
-      const { text, voiceName, mode, emotionStyle, speakerName } = req.body || {};
+      const {
+        text,
+        voiceName,
+        mode,
+        emotionStyle,
+        speakerName,
+        ttsProvider,
+        edgeVoice,
+        targetLanguage,
+        speakerGender,
+      } = req.body || {};
 
       if (typeof text !== 'string' || !text.trim()) {
         res.status(400).json({ error: 'Text is required for speech generation.' });
         return;
       }
+
+      const cleanText = text.trim().slice(0, 1500);
+      const useEdgeTts = ttsProvider === 'edge';
+
+      if (useEdgeTts) {
+        const selectedEdgeVoice = resolveEdgeTtsVoice(
+          targetLanguage,
+          speakerGender,
+          edgeVoice
+        );
+        const wavBytes = await synthesizeWithEdgeTts(cleanText, selectedEdgeVoice);
+        const durationSeconds = Math.max(
+          0.2,
+          Number(((wavBytes.length - 44) / 48000).toFixed(2))
+        );
+        const serverAudioId = crypto.randomUUID();
+        fs.writeFileSync(path.join(TTS_CACHE_DIR, `${serverAudioId}.wav`), wavBytes);
+        res.json({
+          audioBase64: wavBytes.toString('base64'),
+          mimeType: 'audio/wav',
+          durationSeconds,
+          serverAudioId,
+          ttsProvider: 'edge',
+          edgeVoice: selectedEdgeVoice,
+        });
+        return;
+      }
+
       if (typeof voiceName !== 'string' || !ALL_VOICES.has(voiceName)) {
         res.status(400).json({ error: 'Invalid voice selection.' });
         return;
@@ -2557,7 +2818,6 @@ async function startServer() {
       const ttsModels = isNarration
         ? ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-2.5-flash-preview-tts']
         : ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts', 'gemini-2.5-flash-preview-tts'];
-      const cleanText = text.trim().slice(0, 1500);
       const styleHint =
         typeof emotionStyle === 'string' && emotionStyle.trim()
           ? emotionStyle.trim().slice(0, 160)
@@ -2573,17 +2833,21 @@ async function startServer() {
       const base64Audio = await withApiKeyFallback(async ({ ai, hasNextKey }) => {
         const response = await withModelFallback(
           ttsModels,
-          (model) =>
-            ai.models.generateContent({
+          async (model) => {
+            const buildRequest = (includeSpeechMetadata: boolean) => ({
               model,
               contents: [
                 {
                   role: 'user',
                   parts: [
-                    {
-                      text: cleanText,
-                      speechMetadata,
-                    },
+                    includeSpeechMetadata
+                      ? {
+                          text: cleanText,
+                          speechMetadata,
+                        }
+                      : {
+                          text: cleanText,
+                        },
                   ],
                 },
               ],
@@ -2595,7 +2859,21 @@ async function startServer() {
                   },
                 },
               },
-            }),
+            });
+
+            const supportsSpeechMetadata = !model.startsWith('gemini-2.5-');
+            try {
+              return await ai.models.generateContent(
+                buildRequest(supportsSpeechMetadata)
+              );
+            } catch (err: unknown) {
+              const msg = extractFullErrorText(err).toLowerCase();
+              if (supportsSpeechMetadata && msg.includes('speech metadata')) {
+                return await ai.models.generateContent(buildRequest(false));
+              }
+              throw err;
+            }
+          },
           hasNextKey
         );
 

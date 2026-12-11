@@ -57,6 +57,8 @@ interface VideoStageProps {
   onToggleDubPreview: () => void;
   onTimeUpdate: (time: number) => void;
   seekRequest: { time: number; seq: number } | null;
+  onImportScriptFile?: (file: File) => void;
+  importError?: string | null;
 }
 
 export const VideoStage: React.FC<VideoStageProps> = ({
@@ -98,9 +100,12 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   onToggleDubPreview,
   onTimeUpdate,
   seekRequest,
+  onImportScriptFile,
+  importError,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const importScriptInputRef = useRef<HTMLInputElement | null>(null);
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const lastTriggeredSegRef = useRef<string | null>(null);
   const playingSegmentRef = useRef<RecapSegment | null>(null);
@@ -769,7 +774,38 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               </button>
             </>
           )}
+
+          {onImportScriptFile && (
+            <>
+              <input
+                ref={importScriptInputRef}
+                type="file"
+                accept=".srt,.txt,text/plain"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) onImportScriptFile(f);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={() => importScriptInputRef.current?.click()}
+                className="inline-flex h-10 items-center gap-2 rounded-md border border-slate-700 bg-[#0B0F17] px-3.5 text-sm font-medium text-slate-200 transition-colors hover:border-blue-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+              >
+                <Upload className="h-3.5 w-3.5 text-blue-400" />
+                Import Script (.srt / .txt)
+              </button>
+            </>
+          )}
         </div>
+
+        {importError && (
+          <div className="mt-3 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+            {importError}
+          </div>
+        )}
 
         {(isAnalyzing || isTranslating || isEnriching || Boolean(analyzeStatus)) && analyzeStatus && (
           <div className="mt-3 space-y-1.5">

@@ -119,3 +119,20 @@ export function getDefaultVoiceForGender(gender: 'Male' | 'Female', index = 0): 
   }
   return MALE_NARRATOR_VOICES[index % MALE_NARRATOR_VOICES.length].id;
 }
+
+export const EDGE_TTS_VOICE_OPTIONS: {
+  id: string;
+  label: string;
+  gender: 'Male' | 'Female';
+}[] = [
+  { id: 'km-KH-PisethNeural', label: 'Khmer · Piseth (Male)', gender: 'Male' },
+  { id: 'km-KH-SreymomNeural', label: 'Khmer · Sreymom (Female)', gender: 'Female' },
+  { id: 'en-US-AndrewNeural', label: 'English · Andrew (Male)', gender: 'Male' },
+  { id: 'en-US-AvaNeural', label: 'English · Ava (Female)', gender: 'Female' },
+  { id: 'zh-CN-YunxiNeural', label: 'Chinese · Yunxi (Male)', gender: 'Male' },
+  { id: 'zh-CN-XiaoxiaoNeural', label: 'Chinese · Xiaoxiao (Female)', gender: 'Female' },
+  { id: 'th-TH-NiwatNeural', label: 'Thai · Niwat (Male)', gender: 'Male' },
+  { id: 'th-TH-PremwadeeNeural', label: 'Thai · Premwadee (Female)', gender: 'Female' },
+  { id: 'vi-VN-NamMinhNeural', label: 'Vietnamese · NamMinh (Male)', gender: 'Male' },
+  { id: 'vi-VN-HoaiMyNeural', label: 'Vietnamese · HoaiMy (Female)', gender: 'Female' },
+];

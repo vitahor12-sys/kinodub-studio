@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
+  Upload,
   Volume2,
 } from 'lucide-react';
 import {
@@ -15,13 +16,17 @@ import {
   ProjectAnalysis,
   RecapSegment,
   SegmentType,
+  TtsProvider,
 } from '../types/studio';
+import { EDGE_TTS_VOICE_OPTIONS } from '../constants/voices';
 import { formatTimecode } from '../utils/audioMixer';
 
 interface ScriptEditorProps {
   analysis: ProjectAnalysis | null;
   narratorVoice: string;
   targetLanguage: string;
+  ttsProvider: TtsProvider;
+  onTtsProviderChange: (provider: TtsProvider) => void;
   activeSegmentId: string | null;
   isBatchSynthesizing: boolean;
   batchProgress: { done: number; total: number } | null;
@@ -37,13 +42,18 @@ interface ScriptEditorProps {
   onSeekTo: (time: number, segId: string) => void;
   onSynthesizeSegment: (segId: string) => void;
   onSynthesizeAll: (onlyMissing: boolean) => void;
+  onRetryErrors?: () => void;
   onStopBatchTts?: () => void;
+  onImportScriptFile?: (file: File) => void;
+  importError?: string | null;
 }
 
 export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   analysis,
   narratorVoice,
   targetLanguage,
+  ttsProvider,
+  onTtsProviderChange,
   activeSegmentId,
   isBatchSynthesizing,
   batchProgress,
@@ -57,11 +67,16 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
   onSeekTo,
   onSynthesizeSegment,
   onSynthesizeAll,
+  onRetryErrors,
   onStopBatchTts,
+  onImportScriptFile,
+  importError,
 }) => {
   const [filterType, setFilterType] = useState<'all' | SegmentType | 'seo'>('all');
+  const [ttsStatusFilter, setTtsStatusFilter] = useState<'all' | 'ready' | 'error' | 'pending'>('all');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleCopyText = (key: string, text: string) => {
     if (!text.trim()) return;
@@ -82,18 +97,97 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
           Synchronized Script Editor
         </h2>
         <p className="mt-1.5 max-w-sm text-sm text-slate-400">
-          Upload a video and run Gemini multimodal analysis to generate a time-synced recap script
-          with Male Narrator lines and multi-speaker character dialogue.
+          Upload a video and run Gemini multimodal analysis, or import an existing{' '}
+          <span className="text-slate-200">.srt</span> /{' '}
+          <span className="text-slate-200">Production Script (.txt)</span> file to skip re-analyzing.
         </p>
+        {onImportScriptFile && (
+          <>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".srt,.txt,text/plain"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) onImportScriptFile(f);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="mt-4 inline-flex h-9 items-center gap-2 rounded-md border border-slate-700 bg-[#0B0F17] px-4 text-xs font-medium text-slate-200 transition-colors hover:border-blue-500 hover:text-white"
+            >
+              <Upload className="h-3.5 w-3.5 text-blue-400" />
+              Import Script (.srt / .txt)
+            </button>
+          </>
+        )}
+        {importError && (
+          <div className="mt-3 max-w-md rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+            {importError}
+          </div>
+        )}
       </section>
     );
   }
 
+  const resolveCharacterForSegment = (seg: RecapSegment): CharacterCast | undefined => {
+    return analysis.characters.find(
+      (c) => c.name.toLowerCase() === seg.speakerName.toLowerCase()
+    );
+  };
+
+  const resolveVoiceLabelForSegment = (seg: RecapSegment): string => {
+    const provider = seg.ttsProvider || ttsProvider;
+    if (provider === 'edge') {
+      if (seg.edgeVoiceId) return `Edge: ${seg.edgeVoiceId}`;
+      return `Edge (${seg.speakerGender})`;
+    }
+    if (seg.segmentType === 'narration') {
+      return `${narratorVoice} (Narrator)`;
+    }
+    const char = resolveCharacterForSegment(seg);
+    const voiceId = char?.voiceId || (seg.speakerGender === 'Female' ? 'Kore' : 'Charon');
+    return `${voiceId} (${seg.speakerGender})`;
+  };
+
   const segments = [...analysis.segments].sort((a, b) => a.startTime - b.startTime);
-  const filteredSegments =
+  const typeFilteredSegments =
     filterType === 'all' ? segments : segments.filter((s) => s.segmentType === filterType);
+  const filteredSegments = typeFilteredSegments.filter((s) => {
+    if (ttsStatusFilter === 'ready') return Boolean(s.audioBase64);
+    if (ttsStatusFilter === 'error') return Boolean(s.synthesisError);
+    if (ttsStatusFilter === 'pending') return !s.audioBase64 && !s.synthesisError;
+    return true;
+  });
 
   const synthesizedCount = segments.filter((s) => Boolean(s.audioBase64)).length;
+  const errorCount = segments.filter((s) => Boolean(s.synthesisError)).length;
+  const pendingCount = segments.filter((s) => !s.audioBase64 && !s.synthesisError).length;
+
+  const voiceBreakdownMap = new Map<
+    string,
+    { label: string; total: number; ready: number; error: number; pending: number }
+  >();
+  for (const seg of segments) {
+    const label = resolveVoiceLabelForSegment(seg);
+    const entry = voiceBreakdownMap.get(label) || {
+      label,
+      total: 0,
+      ready: 0,
+      error: 0,
+      pending: 0,
+    };
+    entry.total += 1;
+    if (seg.audioBase64) entry.ready += 1;
+    else if (seg.synthesisError) entry.error += 1;
+    else entry.pending += 1;
+    voiceBreakdownMap.set(label, entry);
+  }
+  const voiceBreakdown = Array.from(voiceBreakdownMap.values());
+
   const coveredSeconds = segments.reduce(
     (sum, s) => sum + Math.max(0, s.endTime - s.startTime),
     0
@@ -110,12 +204,6 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
     const audio = new Audio(`data:audio/wav;base64,${audioBase64}`);
     previewAudioRef.current = audio;
     audio.play().catch(() => {});
-  };
-
-  const resolveCharacterForSegment = (seg: RecapSegment): CharacterCast | undefined => {
-    return analysis.characters.find(
-      (c) => c.name.toLowerCase() === seg.speakerName.toLowerCase()
-    );
   };
 
   return (
@@ -162,6 +250,35 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div
+              className="inline-flex h-9 items-center rounded-md border border-slate-700 bg-[#0B0F17] p-0.5"
+              role="group"
+              aria-label="Global TTS Engine"
+            >
+              <button
+                type="button"
+                onClick={() => onTtsProviderChange('gemini')}
+                className={`h-8 rounded px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  ttsProvider === 'gemini'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Gemini TTS
+              </button>
+              <button
+                type="button"
+                onClick={() => onTtsProviderChange('edge')}
+                className={`h-8 rounded px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  ttsProvider === 'edge'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Edge TTS (Free)
+              </button>
+            </div>
+
             <button
               type="button"
               disabled={isBatchSynthesizing || segments.length === 0}
@@ -185,6 +302,17 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                 className="inline-flex h-9 items-center rounded-md border border-red-500/40 bg-red-500/10 px-3 text-xs font-medium text-red-300 hover:bg-red-500/20 whitespace-nowrap shrink-0"
               >
                 Stop
+              </button>
+            )}
+
+            {!isBatchSynthesizing && errorCount > 0 && onRetryErrors && (
+              <button
+                type="button"
+                onClick={onRetryErrors}
+                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-red-500/40 bg-red-500/10 px-3 text-xs font-medium text-red-300 transition-colors hover:bg-red-500/20 whitespace-nowrap shrink-0"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry Errors ({errorCount})
               </button>
             )}
 
@@ -229,6 +357,83 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
             Narrator Voice: {narratorVoice} (Male)
           </span>
         </div>
+
+        {/* TTS Status & Voice Breakdown */}
+        {filterType !== 'seo' && segments.length > 0 && (
+          <div className="mt-3 space-y-2 rounded-md border border-slate-800 bg-[#0B0F17] p-2.5">
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="mr-1 font-medium text-slate-400">TTS Status:</span>
+              <button
+                type="button"
+                onClick={() => setTtsStatusFilter('all')}
+                className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  ttsStatusFilter === 'all'
+                    ? 'bg-slate-700 text-white'
+                    : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                All ({segments.length})
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setTtsStatusFilter((prev) => (prev === 'ready' ? 'all' : 'ready'))
+                }
+                className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  ttsStatusFilter === 'ready'
+                    ? 'bg-emerald-500/30 text-emerald-200 ring-1 ring-emerald-500/60'
+                    : 'bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                }`}
+              >
+                Ready / រួចរាល់ ({synthesizedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setTtsStatusFilter((prev) => (prev === 'error' ? 'all' : 'error'))
+                }
+                className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  ttsStatusFilter === 'error'
+                    ? 'bg-red-500/30 text-red-200 ring-1 ring-red-500/60'
+                    : 'bg-red-500/10 text-red-300 hover:bg-red-500/20'
+                }`}
+              >
+                Error ({errorCount})
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setTtsStatusFilter((prev) => (prev === 'pending' ? 'all' : 'pending'))
+                }
+                className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                  ttsStatusFilter === 'pending'
+                    ? 'bg-slate-600/40 text-slate-100 ring-1 ring-slate-500/60'
+                    : 'bg-slate-800/70 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                }`}
+              >
+                Pending ({pendingCount})
+              </button>
+            </div>
+
+            {voiceBreakdown.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2 text-[11px]">
+                <span className="mr-1 text-slate-500">By Voice:</span>
+                {voiceBreakdown.map((vb) => (
+                  <span
+                    key={vb.label}
+                    className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#111827] px-2 py-0.5 text-slate-300"
+                  >
+                    <span className="font-medium text-slate-200">{vb.label}:</span>
+                    <span className="text-emerald-300">{vb.ready}/{vb.total}</span>
+                    {vb.error > 0 && (
+                      <span className="text-red-300">· {vb.error} err</span>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {filterType === 'seo' ? (
@@ -542,6 +747,49 @@ export const ScriptEditor: React.FC<ScriptEditorProps> = ({
                     <span className="text-xs text-blue-300">
                       Voice: {narratorVoice} (Male)
                     </span>
+                  )}
+
+                  <select
+                    value={seg.ttsProvider || 'default'}
+                    aria-label="Scene TTS engine override"
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      onUpdateSegment(seg.id, {
+                        ttsProvider: val === 'default' ? undefined : (val as TtsProvider),
+                        audioBase64: undefined,
+                      });
+                    }}
+                    className="h-7 rounded border border-slate-700 bg-[#0B0F17] px-2 text-xs text-slate-300 focus:border-blue-500 focus:outline-none"
+                  >
+                    <option value="default">
+                      TTS: Default ({ttsProvider === 'edge' ? 'Edge Free' : 'Gemini'})
+                    </option>
+                    <option value="edge">TTS: Edge (Free)</option>
+                    <option value="gemini">TTS: Gemini</option>
+                  </select>
+
+                  {(seg.ttsProvider || ttsProvider) === 'edge' && (
+                    <select
+                      value={seg.edgeVoiceId || 'auto'}
+                      aria-label="Scene Edge TTS voice"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        onUpdateSegment(seg.id, {
+                          edgeVoiceId: val === 'auto' ? undefined : val,
+                          audioBase64: undefined,
+                        });
+                      }}
+                      className="h-7 rounded border border-emerald-500/40 bg-[#0B0F17] px-2 text-xs text-emerald-300 focus:border-emerald-400 focus:outline-none"
+                    >
+                      <option value="auto">
+                        Auto ({targetLanguage} · {seg.speakerGender})
+                      </option>
+                      {EDGE_TTS_VOICE_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
                   )}
                 </div>
 

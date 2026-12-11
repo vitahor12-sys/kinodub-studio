@@ -1,5 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ExportView } from './components/ExportView';
+import {
+  GeminiKeyStatusData,
+  GeminiKeyStatusPanel,
+} from './components/GeminiKeyStatusPanel';
 import { ScriptEditor } from './components/ScriptEditor';
 import { VideoStage } from './components/VideoStage';
 import { VoiceCastPanel } from './components/VoiceCastPanel';
@@ -14,8 +18,10 @@ import {
   RecapSegment,
   RecapTone,
   SpeakerGender,
+  TtsProvider,
 } from './types/studio';
 import { uploadVideoInChunks } from './utils/audioMixer';
+import { importScriptFileContent } from './utils/scriptImporter';
 
 type StudioTab = 'workspace' | 'voices' | 'export';
 
@@ -33,6 +39,7 @@ export default function App() {
   const [recapTone, setRecapTone] = useState<RecapTone>('movie-recap');
   const [narrationDepth, setNarrationDepth] = useState<NarrationDepth>('detailed');
   const [narratorVoice, setNarratorVoice] = useState<string>(MALE_NARRATOR_VOICES[0].id);
+  const [ttsProvider, setTtsProvider] = useState<TtsProvider>('gemini');
 
   // Audio & subtitle preview controls
   const [originalVolume, setOriginalVolume] = useState<number>(0.15);
@@ -58,6 +65,9 @@ export default function App() {
   const [analyzeStatus, setAnalyzeStatus] = useState<string>('');
   const [analyzeProgress, setAnalyzeProgress] = useState<number | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [isImportedScript, setIsImportedScript] = useState<boolean>(false);
+  const [geminiKeyStatus, setGeminiKeyStatus] = useState<GeminiKeyStatusData | null>(null);
 
   // Playback & batch TTS state
   const [activeSegmentId, setActiveSegmentId] = useState<string | null>(null);
@@ -67,6 +77,42 @@ export default function App() {
 
   const hiddenPickerRef = useRef<HTMLInputElement | null>(null);
   const batchCancelRef = useRef<boolean>(false);
+
+  const fetchGeminiKeyStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/gemini/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as GeminiKeyStatusData;
+      setGeminiKeyStatus(data);
+    } catch {
+      // ignore transient status poll failures
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchGeminiKeyStatus();
+  }, [fetchGeminiKeyStatus]);
+
+  useEffect(() => {
+    const isBusy =
+      isAnalyzing ||
+      isBatchSynthesizing ||
+      isTranslating ||
+      isEnriching ||
+      isGeneratingMetadata;
+    if (!isBusy) return;
+    const timer = window.setInterval(() => {
+      void fetchGeminiKeyStatus();
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [
+    isAnalyzing,
+    isBatchSynthesizing,
+    isTranslating,
+    isEnriching,
+    isGeneratingMetadata,
+    fetchGeminiKeyStatus,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -117,21 +163,65 @@ export default function App() {
   }, [videoFile, targetLanguage, recapTone, narrationDepth]);
 
   const handleSelectFile = (file: File) => {
+    const keepImported = isImportedScript && !videoFile && Boolean(analysis);
     if (videoUrl) URL.revokeObjectURL(videoUrl);
     const nextUrl = URL.createObjectURL(file);
     setVideoFile(file);
     setVideoUrl(nextUrl);
     setVideoDuration(0);
     setServerVideoId(null);
-    setAnalysis(null);
+    if (!keepImported) {
+      setAnalysis(null);
+      setIsImportedScript(false);
+    }
     setPausedResumeInfo(null);
     setActiveAnalyzeJobId(null);
     setIsPausing(false);
     setAnalyzeError(null);
+    setImportError(null);
     setAnalyzeStatus('');
     setAnalyzeProgress(null);
     setActiveSegmentId(null);
     setActiveTab('workspace');
+  };
+
+  const handleImportScriptFile = async (file: File) => {
+    setImportError(null);
+    setAnalyzeError(null);
+    try {
+      const content = await file.text();
+      const imported = importScriptFileContent(file.name, content, {
+        fileName: file.name,
+        targetLanguage,
+        narratorVoice,
+        recapTone,
+        videoDuration,
+      });
+      if (imported.importedNarratorVoice) {
+        const validNarrator = MALE_NARRATOR_VOICES.some(
+          (v) => v.id === imported.importedNarratorVoice
+        );
+        if (validNarrator) {
+          setNarratorVoice(imported.importedNarratorVoice);
+        }
+      }
+      if (imported.importedTargetLanguage) {
+        setTargetLanguage(imported.importedTargetLanguage);
+      }
+      setAnalysis(imported.analysis);
+      setIsImportedScript(true);
+      setPausedResumeInfo(null);
+      setActiveSegmentId(imported.analysis.segments[0]?.id || null);
+      setAnalyzeStatus(
+        `Imported ${imported.analysis.segments.length} segments from ${file.name} (${imported.format.toUpperCase()}) — no video analysis needed.`
+      );
+      setAnalyzeProgress(null);
+      setActiveTab('workspace');
+    } catch (err) {
+      setImportError(
+        err instanceof Error ? err.message : 'Failed to import script file.'
+      );
+    }
   };
 
   const handlePauseAnalysis = async () => {
@@ -503,6 +593,7 @@ export default function App() {
     });
 
     try {
+      const effectiveProvider: TtsProvider = targetSeg.ttsProvider || ttsProvider;
       const res = await fetch('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -512,6 +603,10 @@ export default function App() {
           mode: targetSeg.segmentType,
           emotionStyle: targetSeg.emotionStyle,
           speakerName: targetSeg.speakerName,
+          ttsProvider: effectiveProvider,
+          edgeVoice: targetSeg.edgeVoiceId,
+          targetLanguage,
+          speakerGender: targetSeg.speakerGender,
         }),
       });
       const data = await res.json();
@@ -550,16 +645,13 @@ export default function App() {
           ),
         };
       });
+    } finally {
+      void fetchGeminiKeyStatus();
     }
   };
 
-  const handleSynthesizeAll = async (onlyMissing: boolean) => {
-    if (!analysis) return;
-    const queue = [...analysis.segments]
-      .sort((a, b) => a.startTime - b.startTime)
-      .filter((s) => (onlyMissing ? !s.audioBase64 : true));
-
-    if (queue.length === 0) return;
+  const handleSynthesizeQueue = async (queue: RecapSegment[]) => {
+    if (!analysis || queue.length === 0) return;
 
     batchCancelRef.current = false;
     setIsBatchSynthesizing(true);
@@ -583,6 +675,23 @@ export default function App() {
 
     setIsBatchSynthesizing(false);
     setBatchProgress(null);
+    void fetchGeminiKeyStatus();
+  };
+
+  const handleSynthesizeAll = async (onlyMissing: boolean) => {
+    if (!analysis) return;
+    const queue = [...analysis.segments]
+      .sort((a, b) => a.startTime - b.startTime)
+      .filter((s) => (onlyMissing ? !s.audioBase64 : true));
+    await handleSynthesizeQueue(queue);
+  };
+
+  const handleRetryErrors = async () => {
+    if (!analysis) return;
+    const queue = [...analysis.segments]
+      .sort((a, b) => a.startTime - b.startTime)
+      .filter((s) => Boolean(s.synthesisError));
+    await handleSynthesizeQueue(queue);
   };
 
   const handleStopBatchTts = () => {
@@ -814,7 +923,12 @@ export default function App() {
       {/* Main Studio Viewport */}
       <main className="mx-auto max-w-[1440px] px-6 py-6">
         {activeTab === 'workspace' && (
-          <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+          <div className="space-y-4">
+            <GeminiKeyStatusPanel
+              status={geminiKeyStatus}
+              onRefresh={() => void fetchGeminiKeyStatus()}
+            />
+            <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
             {/* Left Column: Video Preview, Timeline, Analysis & Voice Summary */}
             <div className="flex flex-col gap-4 lg:col-span-6">
               <VideoStage
@@ -839,7 +953,12 @@ export default function App() {
                 subtitleScale={subtitleScale}
                 dubPreviewEnabled={dubPreviewEnabled}
                 onSelectFile={handleSelectFile}
-                onVideoDurationLoaded={setVideoDuration}
+                onVideoDurationLoaded={(dur) => {
+                  setVideoDuration(dur);
+                  setAnalysis((prev) =>
+                    prev && dur > 0 ? { ...prev, videoDurationSeconds: dur } : prev
+                  );
+                }}
                 onTargetLanguageChange={setTargetLanguage}
                 onRecapToneChange={setRecapTone}
                 onNarrationDepthChange={setNarrationDepth}
@@ -856,6 +975,8 @@ export default function App() {
                 onToggleDubPreview={() => setDubPreviewEnabled((v) => !v)}
                 onTimeUpdate={handleVideoTimeUpdate}
                 seekRequest={seekRequest}
+                onImportScriptFile={(f) => void handleImportScriptFile(f)}
+                importError={importError}
               />
 
               {/* Quick Voice Casting Strip */}
@@ -894,6 +1015,8 @@ export default function App() {
                 analysis={analysis}
                 narratorVoice={narratorVoice}
                 targetLanguage={targetLanguage}
+                ttsProvider={ttsProvider}
+                onTtsProviderChange={setTtsProvider}
                 activeSegmentId={activeSegmentId}
                 isBatchSynthesizing={isBatchSynthesizing}
                 batchProgress={batchProgress}
@@ -912,9 +1035,13 @@ export default function App() {
                 }}
                 onSynthesizeSegment={(segId) => synthesizeSegmentById(segId)}
                 onSynthesizeAll={handleSynthesizeAll}
+                onRetryErrors={handleRetryErrors}
                 onStopBatchTts={handleStopBatchTts}
+                onImportScriptFile={(f) => void handleImportScriptFile(f)}
+                importError={importError}
               />
             </div>
+          </div>
           </div>
         )}
 
