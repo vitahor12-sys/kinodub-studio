@@ -13,6 +13,7 @@ import {
   buildServerMasterWavFile,
   ensureFfmpegBinary,
   extractAnalysisChunk,
+  extractGapRecoveryClip,
   generateAssSubtitleFile,
   probeMediaFile,
   runServerMp4Export,
@@ -1181,8 +1182,8 @@ async function analyzeClipWithGemini(params: {
             `Directive: ${getToneDirective(recapTone)}`,
             '',
             'Strict Pure-Dialogue Dubbing Rules:',
-            '1. ZERO NARRATION / NO STORYTELLING: Do NOT generate ANY "narration" or "Narrator" segments. Do NOT narrate silent visual actions, movements, objects, or scenery. Leave silent scenes completely empty (no segment).',
-            '2. Spoken Speech Only: Create a segment ONLY when a person/character in the video speaks audible dialogue or voice lines.',
+            '1. ZERO NARRATION / NO STORYTELLING: Do NOT generate ANY "narration" or "Narrator" segments. Do NOT narrate silent visual actions, movements, objects, or scenery. Leave genuinely silent/music-only scenes empty.',
+            '2. CAPTURE ALL HUMAN SPEECH: Create a segment for EVERY audible spoken line—including casual conversation, soft/quiet voices, short replies, off-screen speakers, or rapid back-and-forth turns. Do NOT skip dialogue pockets in the middle or end of the clip.',
             '3. Character Identification: Every segment MUST have segmentType "dialogue", a consistent speakerName (e.g. "Man 1", "Woman 1", or character name), and accurate speakerGender ("Male" or "Female").',
             `4. Exact Audio-Visual Speech Sync: Anchor startTime and endTime to the exact second the speaker starts and stops talking inside THIS clip (0.0s to ${durationHint > 0 ? durationHint.toFixed(1) : 'end'}). Translate what they actually say naturally into ${targetLanguage} inside translatedText.`,
             '5. Context Fields: In originalDialogue, put the exact transcribed speech heard in the video. In sceneVisual, briefly note who is speaking.',
@@ -1338,8 +1339,8 @@ async function analyzeClipWithGemini(params: {
       );
 
       if (maxGapPasses > 0 && effectiveDuration > 0) {
-        const minGapThreshold = isDialogueOnly ? 12.0 : 6.0;
-        const minTailThreshold = isDialogueOnly ? 10.0 : 5.5;
+        const minGapThreshold = isDialogueOnly ? 6.5 : 6.0;
+        const minTailThreshold = isDialogueOnly ? 5.0 : 5.5;
 
         const findLargeGaps = (segs: NormalizedSegment[], totalDur: number) => {
           const gaps: { from: number; to: number }[] = [];
@@ -1923,6 +1924,406 @@ async function runAnalysisJob(
   }
 }
 
+function findTimelineEmptyGaps(
+  segments: { startTime: number; endTime: number }[],
+  totalDuration: number,
+  minGapSec = 4.0,
+  minEdgeSec = 4.0
+): { from: number; to: number }[] {
+  const sorted = [...segments]
+    .filter((s) => Number.isFinite(s.startTime) && Number.isFinite(s.endTime) && s.endTime > s.startTime)
+    .sort((a, b) => a.startTime - b.startTime);
+
+  const rawGaps: { from: number; to: number }[] = [];
+  if (sorted.length === 0) {
+    if (totalDuration >= minEdgeSec) {
+      rawGaps.push({ from: 0, to: totalDuration });
+    }
+  } else {
+    if (sorted[0].startTime >= minEdgeSec) {
+      rawGaps.push({ from: 0, to: sorted[0].startTime });
+    }
+    let coveredEnd = sorted[0].endTime;
+    for (let i = 1; i < sorted.length; i++) {
+      const seg = sorted[i];
+      if (seg.startTime - coveredEnd >= minGapSec) {
+        rawGaps.push({ from: coveredEnd, to: seg.startTime });
+      }
+      if (seg.endTime > coveredEnd) {
+        coveredEnd = seg.endTime;
+      }
+    }
+    if (totalDuration > 0 && totalDuration - coveredEnd >= minEdgeSec) {
+      rawGaps.push({ from: coveredEnd, to: totalDuration });
+    }
+  }
+
+  // Split any huge empty gap (> 75s) into <= 60s focused windows for higher accuracy
+  const windows: { from: number; to: number }[] = [];
+  for (const g of rawGaps) {
+    const span = g.to - g.from;
+    if (span <= 75) {
+      windows.push({ from: Number(g.from.toFixed(2)), to: Number(g.to.toFixed(2)) });
+    } else {
+      let cur = g.from;
+      while (cur < g.to - 1.0) {
+        const next = Math.min(g.to, cur + 60);
+        if (next - cur >= minGapSec) {
+          windows.push({ from: Number(cur.toFixed(2)), to: Number(next.toFixed(2)) });
+        }
+        cur = next;
+      }
+    }
+  }
+  return windows;
+}
+
+async function analyzeGapClipWithGemini(params: {
+  clipPath: string;
+  mimeType: string;
+  clipDuration: number;
+  targetFocusStart: number;
+  targetFocusEnd: number;
+  targetLanguage: string;
+  recapTone: string;
+  narrationDepth: string;
+  existingCharacters: NormalizedCharacter[];
+}): Promise<{ characters: NormalizedCharacter[]; segments: NormalizedSegment[] }> {
+  const {
+    clipPath,
+    mimeType,
+    clipDuration,
+    targetFocusStart,
+    targetFocusEnd,
+    targetLanguage,
+    recapTone,
+    narrationDepth,
+    existingCharacters,
+  } = params;
+
+  const isDialogueOnly = recapTone === 'dialogue-only';
+
+  return withApiKeyFallback(async ({ ai, hasNextKey }) => {
+    let remoteFileName: string | undefined;
+
+    try {
+      const uploaded = await withRetry(
+        () =>
+          ai.files.upload({
+            file: clipPath,
+            config: { mimeType },
+          }),
+        4
+      );
+      if (!uploaded.name) {
+        throw new Error('Failed to register gap clip with Gemini Files API.');
+      }
+      remoteFileName = uploaded.name;
+
+      let activeFile = uploaded;
+      const pollStart = Date.now();
+      while (activeFile.state === 'PROCESSING') {
+        if (Date.now() - pollStart > 180_000) {
+          throw new Error('Gap clip processing timed out.');
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+        activeFile = await withRetry(() => ai.files.get({ name: remoteFileName! }), 4);
+      }
+
+      if (activeFile.state === 'FAILED' || !activeFile.uri) {
+        throw new Error('Gemini could not process the extracted gap clip.');
+      }
+
+      const knownCast =
+        existingCharacters.length > 0
+          ? `Known cast (reuse exact names & genders if matching): ${existingCharacters.map((c) => `${c.name} (${c.gender})`).join(', ')}`
+          : '';
+
+      const prompt = isDialogueOnly
+        ? [
+            `This short clip (${clipDuration.toFixed(2)}s total) contains an empty gap in our transcript between ${targetFocusStart.toFixed(2)}s and ${targetFocusEnd.toFixed(2)}s.`,
+            `Listen VERY carefully to the audio track—especially between ${targetFocusStart.toFixed(2)}s and ${targetFocusEnd.toFixed(2)}s—and transcribe + translate EVERY spoken human word or sentence that was missed.`,
+            knownCast,
+            `Target dubbing language: ${targetLanguage}.`,
+            'Strict Gap-Recovery Rules:',
+            '1. CAPTURE ALL HUMAN SPEECH: Transcribe normal conversation, soft/quiet speech, short remarks, rapid replies, and off-screen/phone voices. Do NOT skip speech because it is brief or calm.',
+            '2. ZERO NARRATION: Output ONLY segmentType "dialogue" for actual spoken words. If there is genuinely NO human voice (only silence, footsteps, or background music), return an empty segments array [].',
+            `3. Exact Timestamps: Set startTime and endTime strictly inside [0.0s, ${clipDuration.toFixed(2)}s] matching when the voice actually speaks.`,
+            `4. Natural Translation: Put original spoken words in originalDialogue and natural ${targetLanguage} dubbing text in translatedText.`,
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : [
+            `This short clip (${clipDuration.toFixed(2)}s total) corresponds to an empty un-narrated timeline gap between ${targetFocusStart.toFixed(2)}s and ${targetFocusEnd.toFixed(2)}s.`,
+            `Analyze the scene and audio between ${targetFocusStart.toFixed(2)}s and ${targetFocusEnd.toFixed(2)}s and generate the missing synchronized segments.`,
+            knownCast,
+            `Target language: ${targetLanguage}.`,
+            `Directive: ${getToneDirective(recapTone)}`,
+            getDepthDirective(narrationDepth, Math.max(1, targetFocusEnd - targetFocusStart)),
+            `Return non-overlapping segments strictly inside [${targetFocusStart.toFixed(2)}s, ${targetFocusEnd.toFixed(2)}s] with Speaker "Narrator" (Male) for narration or matching character names for spoken dialogue.`,
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+      const response = await withModelFallback(
+        ANALYSIS_MODELS,
+        (model) =>
+          ai.models.generateContent({
+            model,
+            contents: [
+              createPartFromUri(activeFile.uri!, activeFile.mimeType || mimeType),
+              { text: prompt },
+            ],
+            config: {
+              maxOutputTokens: 16384,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              systemInstruction: isDialogueOnly
+                ? `You are a precision speech-recovery translator. Detect EVERY spoken dialogue line in this short clip and translate into ${targetLanguage}. Never invent narration. Return strictly valid JSON.`
+                : `You are an expert film recap storyteller and audiovisual translator. Fill the missing scene gap cleanly in ${targetLanguage}. Return strictly valid JSON.`,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  characters: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        name: { type: Type.STRING },
+                        gender: { type: Type.STRING },
+                        description: { type: Type.STRING },
+                      },
+                      required: ['name', 'gender', 'description'],
+                    },
+                  },
+                  segments: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        startTime: { type: Type.NUMBER },
+                        endTime: { type: Type.NUMBER },
+                        segmentType: { type: Type.STRING },
+                        speakerName: { type: Type.STRING },
+                        speakerGender: { type: Type.STRING },
+                        sceneVisual: { type: Type.STRING },
+                        originalDialogue: { type: Type.STRING },
+                        translatedText: { type: Type.STRING },
+                        emotionStyle: { type: Type.STRING },
+                      },
+                      required: [
+                        'startTime',
+                        'endTime',
+                        'segmentType',
+                        'speakerName',
+                        'speakerGender',
+                        'sceneVisual',
+                        'originalDialogue',
+                        'translatedText',
+                        'emotionStyle',
+                      ],
+                    },
+                  },
+                },
+                required: ['segments'],
+              },
+            },
+          }),
+        hasNextKey
+      );
+
+      const parsed = JSON.parse((response.text ?? '{}').trim());
+      const rawChars: unknown[] = Array.isArray(parsed.characters) ? parsed.characters : [];
+      const rawSegs: unknown[] = Array.isArray(parsed.segments) ? parsed.segments : [];
+      return normalizeCharactersAndSegments(
+        rawChars,
+        rawSegs,
+        clipDuration,
+        existingCharacters,
+        isDialogueOnly
+      );
+    } finally {
+      if (remoteFileName) {
+        try {
+          await ai.files.delete({ name: remoteFileName });
+        } catch {
+          // ignore cleanup
+        }
+      }
+    }
+  });
+}
+
+async function runReanalyzeGapsJob(
+  jobId: string,
+  videoRec: UploadedVideoRecord,
+  options: {
+    targetLanguage: string;
+    recapTone: string;
+    narrationDepth: string;
+    durationHint: number;
+    existingCharacters: NormalizedCharacter[];
+    existingSegments: NormalizedSegment[];
+  }
+): Promise<void> {
+  const job = analysisJobs.get(jobId);
+  if (!job) return;
+
+  try {
+    job.status = 'running';
+    job.progressPct = 3;
+    job.statusMessage = 'Scanning timeline for missing transcript gaps...';
+
+    const ffmpegBin = await ensureFfmpegBinary();
+    const probe =
+      videoRec.durationSeconds > 0
+        ? {
+            durationSeconds: videoRec.durationSeconds,
+            width: videoRec.width,
+            height: videoRec.height,
+            hasAudio: videoRec.hasAudio,
+          }
+        : await probeMediaFile(ffmpegBin, videoRec.filePath);
+
+    const effectiveTotal =
+      probe.durationSeconds > 0
+        ? probe.durationSeconds
+        : Math.max(
+            options.durationHint,
+            options.existingSegments.reduce((m, s) => Math.max(m, s.endTime), 0)
+          );
+
+    const gaps = findTimelineEmptyGaps(options.existingSegments, effectiveTotal, 4.0, 4.0);
+    if (gaps.length === 0) {
+      job.status = 'completed';
+      job.progressPct = 100;
+      job.segmentsCount = 0;
+      job.statusMessage = 'No missing gaps >= 4s found in timeline.';
+      job.result = {
+        addedSegments: [],
+        characters: options.existingCharacters,
+        gapsChecked: 0,
+        videoDurationSeconds: effectiveTotal,
+      };
+      return;
+    }
+
+    const mergedCharacters: NormalizedCharacter[] = [...options.existingCharacters];
+    const addedSegments: NormalizedSegment[] = [];
+
+    for (let i = 0; i < gaps.length; i++) {
+      if (job.pauseRequested) {
+        break;
+      }
+
+      const gap = gaps[i];
+      const padBefore = 1.5;
+      const padAfter = 1.5;
+      const paddedStart = Math.max(0, Number((gap.from - padBefore).toFixed(3)));
+      const paddedEnd = Math.min(effectiveTotal, Number((gap.to + padAfter).toFixed(3)));
+      const clipDuration = Math.max(1, Number((paddedEnd - paddedStart).toFixed(3)));
+      const targetFocusStart = Number((gap.from - paddedStart).toFixed(2));
+      const targetFocusEnd = Number((gap.to - paddedStart).toFixed(2));
+      const gapClipPath = path.join(UPLOAD_DIR, `gap-${jobId}-${i}.mp4`);
+
+      job.progressPct = Math.max(8, Math.min(94, Math.round(((i + 0.15) / gaps.length) * 85) + 5));
+      job.statusMessage = `Re-analyzing missing gap ${i + 1}/${gaps.length} (${formatHhMmSs(gap.from)} – ${formatHhMmSs(gap.to)})...`;
+
+      try {
+        await extractGapRecoveryClip(
+          ffmpegBin,
+          videoRec.filePath,
+          paddedStart,
+          clipDuration,
+          probe.hasAudio,
+          gapClipPath
+        );
+
+        let gapResult!: Awaited<ReturnType<typeof analyzeGapClipWithGemini>>;
+        for (let attempt = 1; attempt <= 4; attempt++) {
+          if (job.pauseRequested) break;
+          try {
+            gapResult = await analyzeGapClipWithGemini({
+              clipPath: gapClipPath,
+              mimeType: 'video/mp4',
+              clipDuration,
+              targetFocusStart,
+              targetFocusEnd,
+              targetLanguage: options.targetLanguage,
+              recapTone: options.recapTone,
+              narrationDepth: options.narrationDepth,
+              existingCharacters: mergedCharacters,
+            });
+            break;
+          } catch (attemptErr) {
+            if (!isTransientApiError(attemptErr) || attempt === 4) {
+              throw attemptErr;
+            }
+            const waitSec = attempt * 7;
+            job.statusMessage = `Connection hiccup on gap ${i + 1}/${gaps.length} — retrying in ${waitSec}s...`;
+            await new Promise((r) => setTimeout(r, waitSec * 1000));
+          }
+        }
+
+        if (job.pauseRequested) break;
+
+        const existingNames = new Set(mergedCharacters.map((c) => c.name.toLowerCase()));
+        for (const ch of gapResult.characters) {
+          if (!existingNames.has(ch.name.toLowerCase())) {
+            existingNames.add(ch.name.toLowerCase());
+            mergedCharacters.push(ch);
+          }
+        }
+
+        const safeMinStart = gap.from > 0 ? gap.from + 0.05 : 0;
+        const safeMaxEnd = gap.to < effectiveTotal ? gap.to - 0.05 : effectiveTotal;
+
+        for (const seg of gapResult.segments) {
+          const globalStart = seg.startTime + paddedStart;
+          const globalEnd = seg.endTime + paddedStart;
+          const mid = (globalStart + globalEnd) / 2;
+          if (mid < gap.from - 0.15 || mid > gap.to + 0.15) {
+            continue;
+          }
+          const clampedStart = Number(Math.max(safeMinStart, Math.min(safeMaxEnd - 0.45, globalStart)).toFixed(2));
+          const clampedEnd = Number(
+            Math.min(safeMaxEnd, Math.max(clampedStart + 0.45, globalEnd)).toFixed(2)
+          );
+          if (clampedEnd - clampedStart < 0.4) continue;
+
+          addedSegments.push({
+            ...seg,
+            id: `gap-${i + 1}-${crypto.randomUUID().slice(0, 6)}`,
+            startTime: clampedStart,
+            endTime: clampedEnd,
+          });
+        }
+        job.segmentsCount = addedSegments.length;
+      } finally {
+        fs.unlink(gapClipPath, () => {});
+      }
+    }
+
+    job.status = 'completed';
+    job.progressPct = 100;
+    job.segmentsCount = addedSegments.length;
+    job.statusMessage =
+      addedSegments.length > 0
+        ? `Recovered ${addedSegments.length} missing lines across ${gaps.length} empty gaps.`
+        : `Checked ${gaps.length} empty gaps — no additional spoken lines detected.`;
+    job.result = {
+      addedSegments,
+      characters: mergedCharacters,
+      gapsChecked: gaps.length,
+      videoDurationSeconds: effectiveTotal,
+    };
+  } catch (err) {
+    job.status = 'failed';
+    job.error = getErrorMessage(err).message;
+    job.statusMessage = 'Gap re-analysis failed.';
+  }
+}
+
 async function runExportJob(
   jobId: string,
   videoRec: UploadedVideoRecord | null,
@@ -2274,6 +2675,60 @@ async function startServer() {
       job.statusMessage = 'Pausing after current part completes...';
     }
     res.json({ ok: true, status: job.status });
+  });
+
+  app.post('/api/reanalyze-gaps-jobs', (req, res) => {
+    try {
+      const {
+        serverVideoId,
+        targetLanguage,
+        recapTone,
+        narrationDepth,
+        videoDuration,
+        existingCharacters,
+        existingSegments,
+      } = req.body || {};
+
+      const rec = getUploadedVideoRecord(String(serverVideoId || '').trim());
+      if (!rec || !fs.existsSync(rec.filePath)) {
+        res.status(404).json({ error: 'Uploaded video not found on server.' });
+        return;
+      }
+
+      const jobId = crypto.randomUUID();
+      analysisJobs.set(jobId, {
+        id: jobId,
+        status: 'queued',
+        progressPct: 1,
+        statusMessage: 'Preparing gap-only re-analysis...',
+        segmentsCount: 0,
+        createdAt: Date.now(),
+      });
+
+      const opts = {
+        targetLanguage:
+          typeof targetLanguage === 'string' && targetLanguage.trim()
+            ? targetLanguage.trim().slice(0, 60)
+            : 'English',
+        recapTone:
+          typeof recapTone === 'string' && recapTone.trim()
+            ? recapTone.trim().slice(0, 40)
+            : 'movie-recap',
+        narrationDepth:
+          typeof narrationDepth === 'string' && narrationDepth.trim()
+            ? narrationDepth.trim().slice(0, 30)
+            : 'detailed',
+        durationHint: Number(videoDuration || 0),
+        existingCharacters: Array.isArray(existingCharacters) ? existingCharacters : [],
+        existingSegments: Array.isArray(existingSegments) ? existingSegments : [],
+      };
+
+      void runReanalyzeGapsJob(jobId, rec, opts);
+      res.json({ jobId });
+    } catch (err) {
+      const { status, message } = getErrorMessage(err);
+      res.status(status).json({ error: message });
+    }
   });
 
   app.get('/api/analyze-jobs/:jobId', (req, res) => {

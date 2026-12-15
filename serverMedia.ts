@@ -367,7 +367,47 @@ export async function extractAnalysisChunk(
     '30',
     '-pix_fmt',
     'yuv420p',
-    ...(hasAudio ? ['-c:a', 'aac', '-b:a', '64k', '-ac', '2', '-ar', '44100'] : ['-an']),
+    ...(hasAudio ? ['-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '44100'] : ['-an']),
+    '-movflags',
+    '+faststart',
+    outPath,
+  ];
+
+  await execFileAsync(ffmpegBin, args, {
+    maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
+  });
+}
+
+export async function extractGapRecoveryClip(
+  ffmpegBin: string,
+  srcPath: string,
+  startSec: number,
+  durationSec: number,
+  hasAudio: boolean,
+  outPath: string
+): Promise<void> {
+  const args = [
+    '-y',
+    '-ss',
+    startSec.toFixed(3),
+    '-t',
+    durationSec.toFixed(3),
+    '-i',
+    srcPath,
+    '-vf',
+    `scale='min(480,iw)':-2,fps=2`,
+    '-c:v',
+    'libx264',
+    '-preset',
+    'ultrafast',
+    '-crf',
+    '29',
+    '-pix_fmt',
+    'yuv420p',
+    ...(hasAudio
+      ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '44100']
+      : ['-an']),
     '-movflags',
     '+faststart',
     outPath,

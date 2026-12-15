@@ -50,6 +50,7 @@ export default function App() {
   // Analysis & script state
   const [analysis, setAnalysis] = useState<ProjectAnalysis | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
+  const [isReanalyzingGaps, setIsReanalyzingGaps] = useState<boolean>(false);
   const [isPausing, setIsPausing] = useState<boolean>(false);
   const [activeAnalyzeJobId, setActiveAnalyzeJobId] = useState<string | null>(null);
   const [pausedResumeInfo, setPausedResumeInfo] = useState<{
@@ -121,7 +122,7 @@ export default function App() {
   }, [videoUrl]);
 
   useEffect(() => {
-    if (!videoFile || isAnalyzing) return;
+    if (!videoFile || isAnalyzing || isReanalyzingGaps) return;
     let cancelled = false;
 
     const params = new URLSearchParams({
@@ -473,6 +474,161 @@ export default function App() {
       setAnalyzeStatus('');
     } finally {
       setIsEnriching(false);
+    }
+  };
+
+  const handleReanalyzeGaps = async () => {
+    if (!videoFile || !analysis || isAnalyzing || isReanalyzingGaps) return;
+    setIsReanalyzingGaps(true);
+    setIsPausing(false);
+    setAnalyzeError(null);
+    setAnalyzeProgress(5);
+    setAnalyzeStatus('Preparing to re-analyze empty timeline gaps...');
+
+    try {
+      let activeServerVideoId = serverVideoId;
+      let effectiveDur = videoDuration || analysis.videoDurationSeconds;
+
+      const ensureUploadedOnServer = async () => {
+        setAnalyzeStatus('Uploading video to server for gap extraction...');
+        const uploaded = await uploadVideoInChunks(videoFile, (pct) => {
+          setAnalyzeProgress(Math.round(pct * 0.2));
+          setAnalyzeStatus(`Uploading video to server (${pct}%)...`);
+        });
+        setServerVideoId(uploaded.serverVideoId);
+        if (uploaded.durationSeconds > 0) {
+          effectiveDur = uploaded.durationSeconds;
+          setVideoDuration(uploaded.durationSeconds);
+        }
+        return uploaded.serverVideoId;
+      };
+
+      if (!activeServerVideoId) {
+        activeServerVideoId = await ensureUploadedOnServer();
+      }
+
+      const compactExistingSegments = analysis.segments.map((s) => ({
+        id: s.id,
+        startTime: s.startTime,
+        endTime: s.endTime,
+        segmentType: s.segmentType,
+        speakerName: s.speakerName,
+        speakerGender: s.speakerGender,
+        sceneVisual: s.sceneVisual,
+        originalDialogue: s.originalDialogue,
+        translatedText: s.translatedText,
+        emotionStyle: s.emotionStyle,
+      }));
+
+      let startRes = await fetch('/api/reanalyze-gaps-jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverVideoId: activeServerVideoId,
+          targetLanguage,
+          recapTone,
+          narrationDepth,
+          videoDuration: effectiveDur,
+          existingCharacters: analysis.characters,
+          existingSegments: compactExistingSegments,
+        }),
+      });
+
+      if (startRes.status === 404) {
+        activeServerVideoId = await ensureUploadedOnServer();
+        startRes = await fetch('/api/reanalyze-gaps-jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            serverVideoId: activeServerVideoId,
+            targetLanguage,
+            recapTone,
+            narrationDepth,
+            videoDuration: effectiveDur,
+            existingCharacters: analysis.characters,
+            existingSegments: compactExistingSegments,
+          }),
+        });
+      }
+
+      const startData = await startRes.json();
+      if (!startRes.ok || !startData.jobId) {
+        throw new Error(startData.error || 'Unable to start missing-gap re-analysis.');
+      }
+
+      const jobId = String(startData.jobId);
+      setActiveAnalyzeJobId(jobId);
+
+      let consecutivePollErrors = 0;
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1500));
+        let pollRes: Response;
+        try {
+          pollRes = await fetch(`/api/analyze-jobs/${encodeURIComponent(jobId)}`);
+          consecutivePollErrors = 0;
+        } catch (pollErr) {
+          consecutivePollErrors += 1;
+          if (consecutivePollErrors >= 8) {
+            throw pollErr;
+          }
+          setAnalyzeStatus('Reconnecting to gap re-analysis progress...');
+          continue;
+        }
+
+        const job = await pollRes.json();
+        if (!pollRes.ok) {
+          throw new Error(job.error || 'Lost connection to gap re-analysis job.');
+        }
+
+        const jobPct = Number(job.progressPct || 0);
+        setAnalyzeProgress(jobPct);
+        const recoveredCount = Number(job.segmentsCount || 0);
+        const countNote = recoveredCount > 0 ? ` · ${recoveredCount} new lines found` : '';
+        setAnalyzeStatus(`${job.statusMessage || 'Scanning missing gaps...'}${countNote}`);
+
+        if (job.status === 'completed' && job.result) {
+          const resultData = job.result as {
+            addedSegments?: RecapSegment[];
+            characters?: CharacterCast[];
+            gapsChecked?: number;
+          };
+          const added = Array.isArray(resultData.addedSegments) ? resultData.addedSegments : [];
+
+          if (added.length > 0) {
+            setAnalysis((prev) => {
+              if (!prev) return prev;
+              const merged = [...prev.segments, ...added].sort((a, b) => a.startTime - b.startTime);
+              return {
+                ...prev,
+                characters: Array.isArray(resultData.characters)
+                  ? resultData.characters
+                  : prev.characters,
+                segments: merged,
+              };
+            });
+          }
+
+          setAnalyzeProgress(null);
+          setAnalyzeStatus(
+            added.length > 0
+              ? `Added ${added.length} recovered line${added.length === 1 ? '' : 's'} into ${resultData.gapsChecked ?? 0} empty gap${resultData.gapsChecked === 1 ? '' : 's'}.`
+              : `Checked ${resultData.gapsChecked ?? 0} empty gap${resultData.gapsChecked === 1 ? '' : 's'} — no extra spoken lines found.`
+          );
+          break;
+        }
+
+        if (job.status === 'failed') {
+          throw new Error(job.error || 'Gap re-analysis failed.');
+        }
+      }
+    } catch (err) {
+      setAnalyzeError(err instanceof Error ? err.message : 'Unable to re-analyze empty gaps.');
+      setAnalyzeStatus('');
+      setAnalyzeProgress(null);
+    } finally {
+      setIsReanalyzingGaps(false);
+      setIsPausing(false);
+      setActiveAnalyzeJobId(null);
     }
   };
 
@@ -965,6 +1121,8 @@ export default function App() {
                 onAnalyze={() => void handleAnalyzeVideo(true)}
                 onAnalyzeFresh={() => void handleAnalyzeVideo(false)}
                 onPauseAnalysis={() => void handlePauseAnalysis()}
+                onReanalyzeGaps={() => void handleReanalyzeGaps()}
+                isReanalyzingGaps={isReanalyzingGaps}
                 onRetranslate={handleRetranslate}
                 isTranslating={isTranslating}
                 onEnrichScript={handleEnrichScript}
