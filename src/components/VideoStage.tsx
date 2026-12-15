@@ -47,6 +47,8 @@ interface VideoStageProps {
   onAnalyze: () => void;
   onAnalyzeFresh?: () => void;
   onPauseAnalysis?: () => void;
+  onReanalyzeGaps?: () => void;
+  isReanalyzingGaps?: boolean;
   onRetranslate: () => void;
   isTranslating: boolean;
   onEnrichScript: () => void;
@@ -90,6 +92,8 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   onAnalyze,
   onAnalyzeFresh,
   onPauseAnalysis,
+  onReanalyzeGaps,
+  isReanalyzingGaps = false,
   onRetranslate,
   isTranslating,
   onEnrichScript,
@@ -350,6 +354,35 @@ export const VideoStage: React.FC<VideoStageProps> = ({
   };
 
   const effectiveDuration = videoDuration > 0 ? videoDuration : 1;
+  const emptyGapHorizon =
+    videoDuration > 0
+      ? videoDuration
+      : sortedSegments.length > 0
+        ? sortedSegments[sortedSegments.length - 1].endTime
+        : 0;
+  const emptyGaps: { from: number; to: number }[] = [];
+  if (hasAnalysis && emptyGapHorizon > 0) {
+    if (sortedSegments.length === 0) {
+      if (emptyGapHorizon >= 4.0) emptyGaps.push({ from: 0, to: emptyGapHorizon });
+    } else {
+      if (sortedSegments[0].startTime >= 4.0) {
+        emptyGaps.push({ from: 0, to: sortedSegments[0].startTime });
+      }
+      let coveredEnd = sortedSegments[0].endTime;
+      for (let i = 1; i < sortedSegments.length; i++) {
+        const seg = sortedSegments[i];
+        if (seg.startTime - coveredEnd >= 4.0) {
+          emptyGaps.push({ from: coveredEnd, to: seg.startTime });
+        }
+        if (seg.endTime > coveredEnd) {
+          coveredEnd = seg.endTime;
+        }
+      }
+      if (emptyGapHorizon - coveredEnd >= 4.0) {
+        emptyGaps.push({ from: coveredEnd, to: emptyGapHorizon });
+      }
+    }
+  }
   const isPortraitVideo = Boolean(
     videoResolution && videoResolution.height > videoResolution.width
   );
@@ -595,6 +628,19 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                 syncTimelineAtTime(seekTo, !videoRef.current.paused);
               }}
             >
+              {emptyGaps.map((gap, idx) => {
+                const leftPct = (gap.from / effectiveDuration) * 100;
+                const widthPct = Math.max(0.4, ((gap.to - gap.from) / effectiveDuration) * 100);
+                return (
+                  <div
+                    key={`gap-${idx}`}
+                    title={`Empty gap (${formatTimecode(gap.from)} – ${formatTimecode(gap.to)}) · No transcript`}
+                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    className="pointer-events-none absolute top-1 bottom-1 rounded-xs border border-dashed border-amber-400/50 bg-amber-500/10"
+                  />
+                );
+              })}
+
               {sortedSegments.map((seg) => {
                 const leftPct = (seg.startTime / effectiveDuration) * 100;
                 const widthPct = Math.max(
@@ -647,7 +693,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             <select
               value={targetLanguage}
               onChange={(e) => onTargetLanguageChange(e.target.value)}
-              disabled={isAnalyzing || isTranslating || isEnriching}
+              disabled={isAnalyzing || isReanalyzingGaps || isTranslating || isEnriching}
               className="h-10 rounded-md border border-slate-700 bg-[#0B0F17] px-3 text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
             >
               {TARGET_LANGUAGES.map((lang) => (
@@ -663,7 +709,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             <select
               value={recapTone}
               onChange={(e) => onRecapToneChange(e.target.value as RecapTone)}
-              disabled={isAnalyzing || isTranslating || isEnriching}
+              disabled={isAnalyzing || isReanalyzingGaps || isTranslating || isEnriching}
               className="h-10 rounded-md border border-slate-700 bg-[#0B0F17] px-3 text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
             >
               {RECAP_TONES.map((tone) => (
@@ -680,7 +726,11 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               value={narrationDepth}
               onChange={(e) => onNarrationDepthChange(e.target.value as NarrationDepth)}
               disabled={
-                isAnalyzing || isTranslating || isEnriching || recapTone === 'dialogue-only'
+                isAnalyzing ||
+                isReanalyzingGaps ||
+                isTranslating ||
+                isEnriching ||
+                recapTone === 'dialogue-only'
               }
               className="h-10 rounded-md border border-slate-700 bg-[#0B0F17] px-3 text-sm text-slate-100 focus:border-blue-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
             >
@@ -703,7 +753,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={!videoUrl || isAnalyzing || isEnriching}
+            disabled={!videoUrl || isAnalyzing || isReanalyzingGaps || isEnriching}
             onClick={onAnalyze}
             className="inline-flex h-10 items-center gap-2 rounded-md bg-blue-600 px-4 text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
           >
@@ -723,7 +773,35 @@ export const VideoStage: React.FC<VideoStageProps> = ({
                     : 'Analyze Video & Generate Script'}
           </button>
 
-          {isAnalyzing && canPause && onPauseAnalysis && (
+          {hasAnalysis && !pausedResumeInfo && onReanalyzeGaps && (
+            <button
+              type="button"
+              disabled={
+                !videoUrl ||
+                isAnalyzing ||
+                isReanalyzingGaps ||
+                isTranslating ||
+                isEnriching ||
+                emptyGaps.length === 0
+              }
+              onClick={onReanalyzeGaps}
+              title={
+                emptyGaps.length > 0
+                  ? `Re-analyze ONLY the ${emptyGaps.length} empty timeline gap(s) missing transcript`
+                  : 'No empty timeline gaps (>= 4s) detected'
+              }
+              className="inline-flex h-10 items-center gap-2 rounded-md border border-amber-500/45 bg-amber-500/10 px-4 text-sm font-medium text-amber-200 transition-colors hover:border-amber-400 hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isReanalyzingGaps ? 'animate-spin' : ''}`} />
+              {isReanalyzingGaps
+                ? 'Re-analyzing Empty Gaps...'
+                : emptyGaps.length > 0
+                  ? `Re-analyze Empty Gaps (${emptyGaps.length})`
+                  : 'No Empty Gaps'}
+            </button>
+          )}
+
+          {(isAnalyzing || isReanalyzingGaps) && canPause && onPauseAnalysis && (
             <button
               type="button"
               disabled={isPausing}
@@ -735,7 +813,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             </button>
           )}
 
-          {!isAnalyzing && pausedResumeInfo && onAnalyzeFresh && (
+          {!isAnalyzing && !isReanalyzingGaps && pausedResumeInfo && onAnalyzeFresh && (
             <button
               type="button"
               disabled={isTranslating || isEnriching}
@@ -750,7 +828,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
             <>
               <button
                 type="button"
-                disabled={isAnalyzing || isTranslating || isEnriching}
+                disabled={isAnalyzing || isReanalyzingGaps || isTranslating || isEnriching}
                 onClick={onEnrichScript}
                 className="inline-flex h-10 items-center gap-2 rounded-md border border-blue-500/40 bg-blue-500/10 px-4 text-sm font-medium text-blue-200 transition-colors hover:border-blue-400 hover:bg-blue-500/20 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
               >
@@ -766,7 +844,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
 
               <button
                 type="button"
-                disabled={isAnalyzing || isTranslating || isEnriching}
+                disabled={isAnalyzing || isReanalyzingGaps || isTranslating || isEnriching}
                 onClick={onRetranslate}
                 className="inline-flex h-10 items-center gap-2 rounded-md border border-slate-700 bg-[#0B0F17] px-4 text-sm font-medium text-slate-200 transition-colors hover:border-slate-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
               >
@@ -790,7 +868,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
               />
               <button
                 type="button"
-                disabled={isAnalyzing}
+                disabled={isAnalyzing || isReanalyzingGaps}
                 onClick={() => importScriptInputRef.current?.click()}
                 className="inline-flex h-10 items-center gap-2 rounded-md border border-slate-700 bg-[#0B0F17] px-3.5 text-sm font-medium text-slate-200 transition-colors hover:border-blue-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap shrink-0"
               >
@@ -807,7 +885,7 @@ export const VideoStage: React.FC<VideoStageProps> = ({
           </div>
         )}
 
-        {(isAnalyzing || isTranslating || isEnriching || Boolean(analyzeStatus)) && analyzeStatus && (
+        {(isAnalyzing || isReanalyzingGaps || isTranslating || isEnriching || Boolean(analyzeStatus)) && analyzeStatus && (
           <div className="mt-3 space-y-1.5">
             <div className="flex items-center justify-between text-xs text-blue-300">
               <span>{analyzeStatus}</span>

@@ -367,7 +367,7 @@ export async function extractAnalysisChunk(
     '30',
     '-pix_fmt',
     'yuv420p',
-    ...(hasAudio ? ['-c:a', 'aac', '-b:a', '96k', '-ac', '2', '-ar', '44100'] : ['-an']),
+    ...(hasAudio ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '44100'] : ['-an']),
     '-movflags',
     '+faststart',
     outPath,
@@ -406,7 +406,18 @@ export async function extractGapRecoveryClip(
     '-pix_fmt',
     'yuv420p',
     ...(hasAudio
-      ? ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '44100']
+      ? [
+          '-af',
+          'highpass=f=80,dynaudnorm=f=150:g=15',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-ac',
+          '2',
+          '-ar',
+          '44100',
+        ]
       : ['-an']),
     '-movflags',
     '+faststart',

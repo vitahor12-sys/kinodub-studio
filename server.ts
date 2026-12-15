@@ -1514,6 +1514,126 @@ async function analyzeClipWithGemini(params: {
         }
       }
     }
+  }).then(async (baseResult) => {
+    if (
+      params.maxGapPasses <= 0 ||
+      !baseResult.videoDurationSeconds ||
+      baseResult.videoDurationSeconds <= 10 ||
+      !fs.existsSync(params.clipPath)
+    ) {
+      return baseResult;
+    }
+
+    const isDialogue = params.recapTone === 'dialogue-only';
+    const remainingGaps = findTimelineEmptyGaps(
+      baseResult.segments,
+      baseResult.videoDurationSeconds,
+      isDialogue ? 7.5 : 8.0,
+      isDialogue ? 6.0 : 7.0
+    ).slice(0, 6);
+
+    if (remainingGaps.length === 0) {
+      return baseResult;
+    }
+
+    try {
+      const ffmpegBin = await ensureFfmpegBinary();
+      const probe = await probeMediaFile(ffmpegBin, params.clipPath);
+      const mergedChars = [...baseResult.characters];
+      const combinedSegs = [...baseResult.segments];
+
+      for (let gIdx = 0; gIdx < remainingGaps.length; gIdx++) {
+        const gap = remainingGaps[gIdx];
+        const paddedStart = Math.max(0, Number((gap.from - 1.5).toFixed(3)));
+        const paddedEnd = Math.min(
+          baseResult.videoDurationSeconds,
+          Number((gap.to + 1.5).toFixed(3))
+        );
+        const gapClipDur = Math.max(1, Number((paddedEnd - paddedStart).toFixed(3)));
+        const gapClipPath = path.join(
+          UPLOAD_DIR,
+          `chunk-gap-${crypto.randomUUID().slice(0, 8)}.mp4`
+        );
+
+        try {
+          await extractGapRecoveryClip(
+            ffmpegBin,
+            params.clipPath,
+            paddedStart,
+            gapClipDur,
+            probe.hasAudio,
+            gapClipPath
+          );
+
+          const recovered = await analyzeGapClipWithGemini({
+            clipPath: gapClipPath,
+            mimeType: 'video/mp4',
+            clipDuration: gapClipDur,
+            targetFocusStart: Number((gap.from - paddedStart).toFixed(2)),
+            targetFocusEnd: Number((gap.to - paddedStart).toFixed(2)),
+            targetLanguage: params.targetLanguage,
+            recapTone: params.recapTone,
+            narrationDepth: params.narrationDepth,
+            existingCharacters: mergedChars,
+          });
+
+          const existingNames = new Set(mergedChars.map((c) => c.name.toLowerCase()));
+          for (const ch of recovered.characters) {
+            if (!existingNames.has(ch.name.toLowerCase())) {
+              existingNames.add(ch.name.toLowerCase());
+              mergedChars.push(ch);
+            }
+          }
+
+          const safeMin = gap.from > 0 ? gap.from + 0.05 : 0;
+          const safeMax =
+            gap.to < baseResult.videoDurationSeconds ? gap.to - 0.05 : baseResult.videoDurationSeconds;
+
+          for (const seg of recovered.segments) {
+            const globalStart = seg.startTime + paddedStart;
+            const globalEnd = seg.endTime + paddedStart;
+            const mid = (globalStart + globalEnd) / 2;
+            if (mid < gap.from - 0.15 || mid > gap.to + 0.15) continue;
+            const clampedStart = Number(
+              Math.max(safeMin, Math.min(safeMax - 0.45, globalStart)).toFixed(2)
+            );
+            const clampedEnd = Number(
+              Math.min(safeMax, Math.max(clampedStart + 0.45, globalEnd)).toFixed(2)
+            );
+            if (clampedEnd - clampedStart < 0.4) continue;
+            combinedSegs.push({
+              ...seg,
+              id: `auto-gap-${gIdx + 1}-${crypto.randomUUID().slice(0, 6)}`,
+              startTime: clampedStart,
+              endTime: clampedEnd,
+            });
+          }
+        } catch (cutGapErr) {
+          console.warn(
+            'Zoomed gap pass skipped:',
+            cutGapErr instanceof Error ? cutGapErr.message : cutGapErr
+          );
+        } finally {
+          fs.unlink(gapClipPath, () => {});
+        }
+      }
+
+      const renormalized = normalizeCharactersAndSegments(
+        [],
+        combinedSegs,
+        baseResult.videoDurationSeconds,
+        mergedChars,
+        isDialogue
+      );
+
+      return {
+        ...baseResult,
+        characters: renormalized.characters,
+        segments: renormalized.segments,
+      };
+    } catch {
+      return baseResult;
+    }
   });
 }
 
@@ -1629,8 +1749,8 @@ async function runAnalysisJob(
       return;
     }
 
-    // Long movie (> 6 min, 34m, 2h+): split into 4-minute (dialogue-only) or 5-minute (recap) chunks sequentially
-    const chunkSeconds = isDialogueOnly ? 240 : 300;
+    // Long movie (> 6 min, 34m, 2h+): split into 2-minute (dialogue-only) or 5-minute (recap) chunks sequentially
+    const chunkSeconds = isDialogueOnly ? 120 : 300;
     const effectiveTotal = totalDuration > 0 ? totalDuration : chunkSeconds;
     const totalChunks = Math.max(1, Math.ceil(effectiveTotal / chunkSeconds));
 
@@ -2076,7 +2196,7 @@ async function analyzeGapClipWithGemini(params: {
             ],
             config: {
               maxOutputTokens: 16384,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
               systemInstruction: isDialogueOnly
                 ? `You are a precision speech-recovery translator. Detect EVERY spoken dialogue line in this short clip and translate into ${targetLanguage}. Never invent narration. Return strictly valid JSON.`
                 : `You are an expert film recap storyteller and audiovisual translator. Fill the missing scene gap cleanly in ${targetLanguage}. Return strictly valid JSON.`,
